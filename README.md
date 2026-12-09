@@ -120,3 +120,9 @@ python3 test_urdf_to_meshes.py
 - Controllers only (no hand tracking). Text display is basic.
 - Speed is limited, acceleration is not beyond what the controller's servo filter does.
 - No collision checking beyond the workspace box.
+
+---
+
+## JAKA Weld (phone + Quest panel app)
+
+`jaka-weld/` holds a separate Android app: a welding pendant for the Zu 7 modelled on the JAKA Welding Kit (jog, teach P1–P9 × S1–S9 seams, run welding-kit template program, monitor). It runs on Android phones/tablets and as a 2D panel app on Quest. It is built by the **Build JAKA Weld APK** workflow; see `jaka-weld/SETUP_GUIDE.md`.

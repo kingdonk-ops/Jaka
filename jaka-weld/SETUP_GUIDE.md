@@ -1,0 +1,136 @@
+# JAKA Weld: Android welding pendant for the JAKA Zu 7
+
+An Android app that does on a phone or tablet what the JAKA welding control stick and the welding-kit screens in Coboπ do. You can jog the torch, record the safe, start, mid and end points for up to 9 programs × 9 seams, set the weld tasks, and start or stop welds. It connects to the controller using the JAKA TCP/IP Control Protocol V3.
+
+---
+
+## 1. How it works
+
+```
+ Android app ──TCP 10001 (JSON commands)──►  JAKA controller ──► Zu 7 arm
+     ▲        ◄─TCP 10000 (status stream)──        │
+     │                                             ▼
+     │                              Welding kit (Coboπ JCApp, licensed)
+     │                                             │ Modbus / hardwire
+     └── taught points + task numbers ──►   template program ──► welder (arc, gas, wire)
+         (user-defined system variables)
+```
+
+* **Port 10001** carries commands: power, enable, jog, moveL/moveC, load/run/pause/stop program, set DO, and read/write user-defined system variables. Only one client can hold this port. A second client takes it over from the first, but the Coboπ app can stay connected.
+* **Port 10000** is the controller's status stream (pose, joints, enable, E-stop, IO, errors). The app shows it live.
+* **The welding kit commands are not part of the TCP/IP protocol.** Arc start, weaving, multi-pass and seam tracking only run inside a Coboπ program. So the app never switches the arc on by itself. It writes the taught seam into system variables, then runs one **template program** on the controller. That program uses the welding-kit commands and reads its points and task numbers from those variables. If the phone disconnects, the controller still controls the arc.
+
+## 2. What the app does
+
+| Welding kit / control stick | In the app |
+|---|---|
+| Motion joystick, Linear/Rotation, speed ± | **Jog** tab: Base/Tool/Joint, Linear/Rotation, hold-to-jog or 0.1/1/5 steps, speed ± |
+| P / S selectors (1–9) | P1–P9 and S1–S9 selectors on the Teach and Weld tabs |
+| Safe 1 / Weld start / mid / end / Safe 2 buttons | **Teach** tab, "Record" button for each point (stores the torch-tip pose), plus "Go" to move to it |
+| Weld enable (dry run / weld) | **Weld** tab: DRY RUN / WELD MODE switch, passed to the program as `wp_dry_run` |
+| Start / Pause / Stop | Run this seam, Run all seams, Pause, Resume, and a STOP button on every screen |
+| Program / JOB welding tasks, weaving task | Per-seam task numbers and weld speed |
+| Wire feed / retract, gas test | Hold buttons (hardwired welders, set the DO outputs in Setup) |
+| Monitoring | **Monitor** tab: state, pose, DI/DO, log |
+| — | **Path check**: drives the taught path with no program and no arc |
+
+Weld parameters such as current, voltage, wire speed, arc start/end delays, weave pattern and width are kept in the welding kit's task tables. Up to 50 tasks are allowed of each kind. The app picks the task numbers. It does not copy the kit's parameter screens.
+
+## 3. Controller setup (one time)
+
+### 3.1 Requirements (from the Welding Kit manual)
+* Controller 1.7.2.40 or later (x64), Coboπ 2.1.4 or later, welding kit v3_1_6 installed, switched on in JCApp and **licensed**
+* Welder connected (Modbus or hardwire) and showing "communication normal" in Device Configuration
+* Torch TCP calibrated with the six-point method (average error ≤ 1 mm for touch sensing)
+* Program/JOB, weaving and other task tables set up in the welding kit
+
+### 3.2 Create the user-defined system variables
+In Coboπ, create these **persistent user-defined system variables**. The names must match the app's variable prefix, which is `wp_` by default:
+
+| Name | Type | Meaning |
+|---|---|---|
+| `wp_safe1` `wp_start` `wp_mid` `wp_end` `wp_safe2` | Pose | Taught points (mm, deg; torch TCP) |
+| `wp_arc` | Number | 1 = arc seam (MoveC through mid), 0 = straight |
+| `wp_weld_task` | Number | JOB task (JOB mode) or arc-start + weld task (Program mode) |
+| `wp_arc_end_task` | Number | Arc-end task (Program mode) |
+| `wp_weave_task` | Number | Weaving task, 0 = no weave |
+| `wp_speed` | Number | Weld travel speed, mm/s |
+| `wp_dry_run` | Number | 1 = dry run (no arc), 0 = weld |
+| `wp_prog`, `wp_seam` | Number | P and S numbers (for logging or branching) |
+
+> If your controller won't accept pose values written over TCP, turn on **"Write poses as 6 numbers"** in Setup. Then create numeric variables `wp_start_x`, `wp_start_y`, `wp_start_z`, `wp_start_rx`, `wp_start_ry`, `wp_start_rz` (and the same for safe1, mid, end, safe2), and build the poses in the program with a calculate block.
+
+### 3.3 Build the template program `weld_template.jks`
+In Programming, open **Extend** and filter by `jaka_welding_kit`:
+
+```
+1  IF wp_dry_run == 1
+       Switch Welding Mode → Dry run
+   ELSE
+       Switch Welding Mode → Weld
+2  MoveJ   → wp_safe1
+3  MoveL   → wp_start                          (approach speed)
+4  JOB Welding – Arc Start   (task = wp_weld_task)
+       [Program mode: Program Welding – Arc Start, arc start task = wp_weld_task, welding task = wp_weld_task]
+5  IF wp_weave_task > 0 → Activate Weaving Weld (task = wp_weave_task)
+6  IF wp_arc == 1 → MoveC via wp_mid to wp_end, speed wp_speed
+   ELSE          → MoveL to wp_end,             speed wp_speed
+7  IF wp_weave_task > 0 → Deactivate Weaving Weld
+8  JOB Welding – Arc End
+       [Program mode: Program Welding – Arc End, arc end task = wp_arc_end_task]
+9  MoveL   → wp_safe2
+```
+
+**Check this first:** the manual describes typing numbers into the task fields of the welding-kit blocks. It only says outright that the Timed Wire Feed block accepts a dragged-in variable. If a block won't take `wp_weld_task` or `wp_weave_task`, use an IF/ELSE chain on the variable with fixed task numbers in each branch, or keep one template per task set. Touch sensing, laser seam finding/tracking and multi-pass blocks can go into the same template as needed.
+
+Save it, then enter the same file name in the app's Setup. Trajectory files use the prefix `track/`.
+
+## 4. Network
+* The phone or tablet must be on the same subnet as the control cabinet. The default robot IP in the manuals is 192.168.0.10. The welder and laser tracker share that subnet.
+* For field use, a small Wi-Fi access point on the cabinet LAN works well. Wired USB-C Ethernet works too.
+* On connect, the app sets the controller's network-exception handling to **stop the program** if the link drops (Setup, "Network watchdog ms").
+  Per the V3 protocol, this handler stops motion but **does not yet switch DOs off**. That is the reason the app never drives the arc output directly.
+
+## 5. First-run checklist
+1. Setup: enter the IP and press **Connect**. Robot info should appear and the status dot should turn colored.
+2. Press **Power ON**, then **Enable**. Set the **Tool ID** of the calibrated torch and reconnect.
+3. Jog: check each axis at low speed. Releasing the button must stop the motion.
+4. Teach: on P1 S1, record Safe 1, Start, End and Safe 2.
+5. Weld: run **Path check** with no arc and watch the torch follow the seam.
+6. Weld: press **Test variables**. The log should show `wp_start = [...]`.
+7. **Run this seam** in DRY RUN. The template runs with no arc.
+8. Only after that, with PPE, screens and fume extraction in place, switch to WELD MODE.
+
+## 6. Safety
+* The **hardware E-stop** on the cabinet or teach pendant is the primary stop. Keep it within reach. The app's STOP button is a software stop sent over Wi-Fi.
+* Hold-to-jog stops when you release the button and when the app goes to the background. The controller watchdog stops the program if the link drops.
+* Weld mode needs a deliberate switch and shows a red banner. Dry run is the default each time the app starts.
+* Only one client may control port 10001. Don't run a second copy of this app or the Quest teleop app against the same robot at the same time.
+
+## 7. Building the APK
+* **GitHub Actions**: this app lives in `jaka-weld/` in the `kingdonk-ops/Jaka` repo. Any push that changes `jaka-weld/**` runs **Build JAKA Weld APK (phone + Quest)** (`.github/workflows/build-weld-apk.yml`). Open the repo's **Actions** tab, select the run, and download the **jaka-weld-apk** artifact (a zip containing `app-debug.apk`). You can also start a build by hand with "Run workflow".
+* **Android Studio** (Ladybug or newer): File → Open → the `jaka-weld` folder, then Run, or Build → Build APK(s).
+* The same APK installs on Android phones/tablets (Android 10+) and on Meta Quest.
+
+## 8. Running on a Meta Quest headset
+The app runs on Quest as a **2D panel app** (a floating window), not an immersive VR app. It works alongside passthrough, so you can see the robot while you jog and teach.
+1. Turn on Developer Mode for the headset (Meta Horizon phone app → Devices → Developer mode).
+2. Connect the headset to a PC with USB-C and accept "Allow USB debugging" in the headset.
+3. Install with Meta Quest Developer Hub (drag the APK in) or `adb install -r app-debug.apk`.
+4. In the headset, open **Library → Unknown Sources → JAKA Weld**.
+5. Connect the Quest's Wi-Fi to the robot network, the same subnet as the cabinet.
+
+Using it on Quest:
+* Point the controller ray at a button and **hold the trigger** to jog. Release the trigger and the robot stops. A pinch-and-hold with hand tracking works the same way.
+* The panel opens at 1024 × 720 dp and can be resized. All buttons are at least 48 dp, Meta's minimum hit target.
+* Taking the headset off, or pressing the Meta button, pauses the app, which stops any active jog.
+* Your Quest teleop app and this app both use port 10001. Only one of them can control the robot at a time, so close one before connecting the other.
+
+## 9. Source map
+| File | Purpose |
+|---|---|
+| `net/JakaClient.kt` | Port 10001 JSON command client (brace-framed, one request at a time) |
+| `net/StatusStream.kt` | Port 10000 status listener with auto-reconnect |
+| `data/Models.kt` | Programs, seams, points, settings, persistence |
+| `WeldViewModel.kt` | Connect, jog, teach, path check, template runner, STOP |
+| `ui/Screens.kt` | Setup / Jog / Teach / Weld / Monitor tabs |
