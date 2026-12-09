@@ -55,6 +55,7 @@ except ImportError:
     sys.exit(0)
 
 # ---- end to end with a real STEP file, built with OpenCascade ----
+print("TDF_LabelSequence found in", s.ocp_class("TDF_LabelSequence", "TDF").__module__)
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox  # noqa: E402
 from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec  # noqa: E402
 from OCP.Quantity import Quantity_Color, Quantity_TypeOfColor  # noqa: E402

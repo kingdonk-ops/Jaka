@@ -75,6 +75,29 @@ def write_stl(path, tris):
         f.write(rec.tobytes())
 
 
+def ocp_class(name, *modules):
+    """Finds an OpenCascade class; its module differs between OCP releases."""
+    import importlib
+
+    for m in modules:
+        try:
+            return getattr(importlib.import_module("OCP." + m), name)
+        except (ImportError, AttributeError):
+            pass
+    import pkgutil
+
+    import OCP
+
+    for info in pkgutil.iter_modules(OCP.__path__):
+        try:
+            mod = importlib.import_module("OCP." + info.name)
+        except Exception:  # some modules need optional system libraries
+            continue
+        if hasattr(mod, name):
+            return getattr(mod, name)
+    raise ImportError(f"{name} not found in this OCP version")
+
+
 def read_parts(step_path, deflection):
     """Returns [(name, finish, triangles Nx3x3 in CAD assembly coords)]. Needs OCP (pip install cadquery-ocp)."""
     from OCP.BRep import BRep_Tool
@@ -84,13 +107,15 @@ def read_parts(step_path, deflection):
     from OCP.STEPCAFControl import STEPCAFControl_Reader
     from OCP.TCollection import TCollection_ExtendedString
     from OCP.TDataStd import TDataStd_Name
-    from OCP.TDF import TDF_Label, TDF_LabelSequence
+    from OCP.TDF import TDF_Label
     from OCP.TDocStd import TDocStd_Document
     from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
     from OCP.XCAFDoc import XCAFDoc_ColorType, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+
+    TDF_LabelSequence = ocp_class("TDF_LabelSequence", "TDF", "TDF_LabelSequence", "NCollection")
 
     doc = TDocStd_Document(TCollection_ExtendedString("XmlOcaf"))
     reader = STEPCAFControl_Reader()
