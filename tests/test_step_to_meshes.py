@@ -55,15 +55,6 @@ except ImportError:
     sys.exit(0)
 
 # ---- end to end with a real STEP file, built with OpenCascade ----
-import OCP  # noqa: E402
-from OCP.XCAFDoc import XCAFDoc_ShapeTool as _ST  # noqa: E402
-
-print("OCP", getattr(OCP, "__version__", "?"))
-for _n in ("GetComponents_s", "GetFreeShapes", "GetReferredShape_s", "GetLocation_s", "GetShape_s", "IsAssembly_s"):
-    print(_n, (getattr(_ST, _n).__doc__ or "").strip().splitlines()[:3])
-import OCP.TDF as _TDF  # noqa: E402
-
-print("TDF names:", [n for n in dir(_TDF) if "Label" in n][:40])
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox  # noqa: E402
 from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec  # noqa: E402
 from OCP.Quantity import Quantity_Color, Quantity_TypeOfColor  # noqa: E402

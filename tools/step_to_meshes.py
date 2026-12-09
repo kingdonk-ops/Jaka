@@ -75,29 +75,6 @@ def write_stl(path, tris):
         f.write(rec.tobytes())
 
 
-def ocp_class(name, *modules):
-    """Finds an OpenCascade class; its module differs between OCP releases."""
-    import importlib
-
-    for m in modules:
-        try:
-            return getattr(importlib.import_module("OCP." + m), name)
-        except (ImportError, AttributeError):
-            pass
-    import pkgutil
-
-    import OCP
-
-    for info in pkgutil.iter_modules(OCP.__path__):
-        try:
-            mod = importlib.import_module("OCP." + info.name)
-        except Exception:  # some modules need optional system libraries
-            continue
-        if hasattr(mod, name):
-            return getattr(mod, name)
-    raise ImportError(f"{name} not found in this OCP version")
-
-
 def read_parts(step_path, deflection):
     """Returns [(name, finish, triangles Nx3x3 in CAD assembly coords)]. Needs OCP (pip install cadquery-ocp)."""
     from OCP.BRep import BRep_Tool
@@ -115,7 +92,15 @@ def read_parts(step_path, deflection):
     from OCP.TopoDS import TopoDS
     from OCP.XCAFDoc import XCAFDoc_ColorType, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-    TDF_LabelSequence = ocp_class("TDF_LabelSequence", "TDF", "TDF_LabelSequence", "NCollection")
+    try:  # OCP 7.x
+        from OCP.TDF import TDF_LabelSequence
+    except ImportError:  # OCP 8.x
+        from OCP.collections import Sequence_TDF_Label as TDF_LabelSequence
+
+    def labels(seq):
+        if hasattr(seq, "Length"):
+            return [seq.Value(i) for i in range(1, seq.Length() + 1)]
+        return list(seq)
 
     doc = TDocStd_Document(TCollection_ExtendedString("XmlOcaf"))
     reader = STEPCAFControl_Reader()
@@ -172,8 +157,7 @@ def read_parts(step_path, deflection):
         if XCAFDoc_ShapeTool.IsAssembly_s(label):
             comps = TDF_LabelSequence()
             XCAFDoc_ShapeTool.GetComponents_s(label, comps, False)
-            for i in range(1, comps.Length() + 1):
-                comp = comps.Value(i)
+            for comp in labels(comps):
                 ref = TDF_Label()
                 XCAFDoc_ShapeTool.GetReferredShape_s(comp, ref)
                 loc = XCAFDoc_ShapeTool.GetLocation_s(comp)
@@ -186,8 +170,7 @@ def read_parts(step_path, deflection):
 
     free = TDF_LabelSequence()
     shapes.GetFreeShapes(free)
-    for i in range(1, free.Length() + 1):
-        lab = free.Value(i)
+    for lab in labels(free):
         walk(lab, gp_Trsf(), name_of(lab) if link_of(name_of(lab)) is not None else "")
     return out
 
