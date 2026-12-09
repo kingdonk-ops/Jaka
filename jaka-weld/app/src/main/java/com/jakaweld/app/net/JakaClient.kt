@@ -197,6 +197,12 @@ class JakaClient {
     suspend fun setDigitalOutput(type: Int, index: Int, on: Boolean) =
         call("set_digital_output", mapOf("type" to type, "index" to index, "value" to if (on) 1 else 0))
 
+    suspend fun setAnalogOutput(type: Int, index: Int, value: Double) =
+        call("set_analog_output", mapOf("type" to type, "index" to index, "value" to value))
+
+    suspend fun getDigitalInput(type: Int, index: Int): Int =
+        call("get_digital_input", mapOf("type" to type, "index" to index)).optInt("value", 0)
+
     suspend fun setUserVariable(alias: String, type: Int, value: String) =
         call("modify_user_defined_variable", mapOf("alias" to alias, "type" to type, "value" to value))
 

@@ -13,6 +13,7 @@ import com.jakaweld.app.data.PoseFormat
 import com.jakaweld.app.data.Seam
 import com.jakaweld.app.data.Store
 import com.jakaweld.app.data.WeldProgram
+import com.jakaweld.app.data.WeldControl
 import com.jakaweld.app.net.JakaClient
 import com.jakaweld.app.net.RobotStatus
 import com.jakaweld.app.net.StatusStream
@@ -158,15 +159,47 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
     fun stopAll() {
         runJob?.cancel()
         viewModelScope.launch(Dispatchers.IO + NonCancellable) {
+            outputsOff()
             activeJog?.let { (c, a) -> runCatching { client.jogStop(c, a) } }
             activeJog = null
             runCatching { client.stopProgram() }
-            listOf(
-                settings.gasDoType to settings.gasDoIndex,
-                settings.wireFeedDoType to settings.wireFeedDoIndex,
-                settings.wireRetractDoType to settings.wireRetractDoIndex,
-            ).filter { it.second > 0 }.forEach { (t, i) -> runCatching { client.setDigitalOutput(t, i, false) } }
             withContext(Dispatchers.Main) { log("STOP sent"); running = false; runInfo = "Stopped" }
+        }
+    }
+
+    /** Called when the app leaves the foreground (headset taken off, Meta button, another app). */
+    fun onAppPaused() {
+        jogRelease()
+        if (running) {
+            log("App paused during a run: stopping")
+            stopAll()
+        }
+    }
+
+    /** True while the app has the arc output switched on. */
+    @Volatile private var arcOn = false
+
+    /**
+     * Switches arc, gas and wire outputs off. If the command link has dropped it reconnects once
+     * and tries again, because a hardwired arc stays on until someone switches it off.
+     */
+    private suspend fun outputsOff() {
+        val outs = listOf(
+            settings.arcDoType to settings.arcDoIndex,
+            settings.gasDoType to settings.gasDoIndex,
+            settings.wireFeedDoType to settings.wireFeedDoIndex,
+            settings.wireRetractDoType to settings.wireRetractDoIndex,
+        ).filter { it.second > 0 }
+        if (outs.isEmpty()) return
+        suspend fun attempt(): Boolean = outs.map { (t, i) -> runCatching { client.setDigitalOutput(t, i, false) }.isSuccess }.first()
+        var ok = attempt()
+        if (!ok) {
+            runCatching { client.connect(settings.host) }
+            ok = attempt()
+        }
+        if (ok) arcOn = false
+        withContext(Dispatchers.Main) {
+            if (!ok && settings.arcDoIndex > 0) log("WARNING: could not switch the arc output off. Use the E-stop / welder switch.")
         }
     }
 
@@ -236,6 +269,12 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
         while (System.currentTimeMillis() - t0 < timeoutMs) {
             if (status.estop) throw IllegalStateException("Emergency stop")
             if (status.protectiveStop) throw IllegalStateException("Protective stop")
+            if (arcOn) {
+                if (status.hasError) throw IllegalStateException("Robot error ${status.errCode} while welding")
+                if (System.currentTimeMillis() - status.received > 1500) throw IllegalStateException("Lost robot status while welding")
+                if (settings.arcOkDiIndex > 0 && client.getDigitalInput(settings.arcOkDiType, settings.arcOkDiIndex) != 1)
+                    throw IllegalStateException("Arc lost (arc-OK input dropped)")
+            }
             val m = client.motionState()
             if (m.optBoolean("inpos", false) && m.optInt("queue", 0) == 0) return
             delay(120)
@@ -259,12 +298,77 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Runs the welding-kit template program on the controller once per seam. */
     fun runProgram(allSeams: Boolean) {
         val prog = programs[selProgram]
         val list = if (allSeams) prog.seams.withIndex().filter { it.value.include && it.value.isComplete() }
         else listOf(IndexedValue(selSeam, currentSeam())).filter { it.value.isComplete() }
         if (list.isEmpty()) { log("No complete seams to run"); return }
+        if (settings.weldControl == WeldControl.DIRECT_IO) runDirect(list) else runKitProgram(list)
+    }
+
+    /**
+     * Direct IO welding, run entirely from the app:
+     * safe 1 -> start -> gas -> arc -> (arc OK) -> weld move -> crater -> arc off -> post-flow -> safe 2.
+     * Any error, STOP, pause or lost link switches the outputs off.
+     */
+    private fun runDirect(list: List<IndexedValue<Seam>>) {
+        val st = settings
+        if (!dryRun && st.arcDoIndex <= 0) { log("Set the Arc start output in Setup first"); return }
+        val mode = if (dryRun) "DRY RUN" else "WELD"
+        startRun("$mode P${selProgram + 1}: ${list.size} seam(s) (direct IO)") {
+            try {
+                for ((i, seam) in list) {
+                    val p = seam.points
+                    val tag = "$mode P${selProgram + 1} S${i + 1}"
+                    runInfo = "$tag: to safe point 1"; client.endMove(p[PointKind.SAFE1]!!, st.travelJointSpeed); waitMotionDone()
+                    runInfo = "$tag: approach start"; client.moveL(p[PointKind.START]!!, st.approachSpeed); waitMotionDone()
+                    if (!dryRun) {
+                        if (st.aoCurrentIndex > 0) client.setAnalogOutput(st.aoCurrentType, st.aoCurrentIndex, seam.aoCurrent)
+                        if (st.aoVoltageIndex > 0) client.setAnalogOutput(st.aoVoltageType, st.aoVoltageIndex, seam.aoVoltage)
+                        if (st.gasDoIndex > 0) {
+                            runInfo = "$tag: pre-flow"
+                            client.setDigitalOutput(st.gasDoType, st.gasDoIndex, true)
+                            delay((st.preFlowS * 1000).toLong())
+                        }
+                        runInfo = "$tag: ARC START"
+                        arcOn = true
+                        client.setDigitalOutput(st.arcDoType, st.arcDoIndex, true)
+                        if (st.arcOkDiIndex > 0) {
+                            val t0 = System.currentTimeMillis()
+                            while (client.getDigitalInput(st.arcOkDiType, st.arcOkDiIndex) != 1) {
+                                if (System.currentTimeMillis() - t0 > (st.arcOkTimeoutS * 1000).toLong())
+                                    throw IllegalStateException("Arc did not strike within ${st.arcOkTimeoutS}s")
+                                delay(40)
+                            }
+                        }
+                        delay((st.arcStartDwellS * 1000).toLong())
+                    }
+                    runInfo = "$tag: ${if (dryRun) "along seam (no arc)" else "WELDING"}"
+                    if (seam.arc) client.moveC(p[PointKind.MID]!!, p[PointKind.END]!!, seam.weldSpeed)
+                    else client.moveL(p[PointKind.END]!!, seam.weldSpeed)
+                    waitMotionDone()
+                    if (!dryRun) {
+                        runInfo = "$tag: crater fill"
+                        delay((st.craterS * 1000).toLong())
+                        client.setDigitalOutput(st.arcDoType, st.arcDoIndex, false)
+                        arcOn = false
+                        runInfo = "$tag: post-flow"
+                        delay((st.postFlowS * 1000).toLong())
+                        if (st.gasDoIndex > 0) client.setDigitalOutput(st.gasDoType, st.gasDoIndex, false)
+                    }
+                    runInfo = "$tag: retract to safe point 2"; client.moveL(p[PointKind.SAFE2]!!, st.approachSpeed); waitMotionDone()
+                    log("Seam S${i + 1} done")
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    if (arcOn || !dryRun) outputsOff()
+                }
+            }
+        }
+    }
+
+    /** Runs the welding-kit template program on the controller once per seam. */
+    private fun runKitProgram(list: List<IndexedValue<Seam>>) {
         val mode = if (dryRun) "DRY RUN" else "WELD"
         startRun("$mode P${selProgram + 1}: ${list.size} seam(s)") {
             runInfo = "Checking controller variables"

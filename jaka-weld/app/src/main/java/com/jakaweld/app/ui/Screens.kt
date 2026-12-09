@@ -40,6 +40,7 @@ import com.jakaweld.app.JogFrame
 import com.jakaweld.app.WeldViewModel
 import com.jakaweld.app.data.PointKind
 import com.jakaweld.app.data.PoseFormat
+import com.jakaweld.app.data.WeldControl
 import com.jakaweld.app.data.fmtPose
 
 private val tabs = listOf("Setup", "Jog", "Teach", "Weld", "Monitor")
@@ -137,7 +138,44 @@ private fun SetupScreen(vm: WeldViewModel) {
             IntField("User frame ID", st.userId, Modifier.weight(1f)) { vm.updateSettings(st.copy(userId = it)) }
         }
     }
-    Section("Welding kit template program") {
+    Section("How the welder is controlled") {
+        ButtonRow {
+            val d = st.weldControl == WeldControl.DIRECT_IO
+            PadButton("Direct IO (no Coboπ)", Modifier.weight(1f), color = if (d) Amber else PanelHi, textColor = if (d) Color.Black else Color.White) {
+                vm.updateSettings(st.copy(weldControl = WeldControl.DIRECT_IO))
+            }
+            PadButton("JAKA welding kit", Modifier.weight(1f), color = if (!d) Amber else PanelHi, textColor = if (!d) Color.Black else Color.White) {
+                vm.updateSettings(st.copy(weldControl = WeldControl.WELDING_KIT))
+            }
+        }
+        Text(
+            if (st.weldControl == WeldControl.DIRECT_IO)
+                "The app switches the welder's arc-start (and gas) wires through the control cabinet's digital outputs and moves the torch itself. Needs a welder with a hardwired robot interface, and the arc must also be cut by the E-stop in hardware (see guide)."
+            else "The app runs a JAKA welding-kit program on the controller. Needs Coboπ, the welding kit licence and a template program.",
+            fontSize = 12.sp, color = Color.LightGray,
+        )
+    }
+    if (st.weldControl == WeldControl.DIRECT_IO) Section("Direct IO welder wiring") {
+        Text("Type 0 = cabinet IO, 1 = tool IO. Index = channel number (from 1). Index 0 = not used.", fontSize = 12.sp, color = Color.LightGray)
+        DoRow("Arc start (DO)", st.arcDoType, st.arcDoIndex) { t, i -> vm.updateSettings(st.copy(arcDoType = t, arcDoIndex = i)) }
+        DoRow("Gas valve (DO)", st.gasDoType, st.gasDoIndex) { t, i -> vm.updateSettings(st.copy(gasDoType = t, gasDoIndex = i)) }
+        DoRow("Arc OK / current flowing (DI)", st.arcOkDiType, st.arcOkDiIndex) { t, i -> vm.updateSettings(st.copy(arcOkDiType = t, arcOkDiIndex = i)) }
+        DoRow("Wire speed / current (AO)", st.aoCurrentType, st.aoCurrentIndex) { t, i -> vm.updateSettings(st.copy(aoCurrentType = t, aoCurrentIndex = i)) }
+        DoRow("Voltage (AO)", st.aoVoltageType, st.aoVoltageIndex) { t, i -> vm.updateSettings(st.copy(aoVoltageType = t, aoVoltageIndex = i)) }
+        Text("Timing (seconds)", color = Amber, fontSize = 13.sp, modifier = Modifier.padding(top = 6.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            NumberField("Gas pre-flow", st.preFlowS, Modifier.weight(1f)) { vm.updateSettings(st.copy(preFlowS = it.coerceIn(0.0, 5.0))) }
+            NumberField("Arc OK timeout", st.arcOkTimeoutS, Modifier.weight(1f)) { vm.updateSettings(st.copy(arcOkTimeoutS = it.coerceIn(0.2, 5.0))) }
+            NumberField("Start dwell", st.arcStartDwellS, Modifier.weight(1f)) { vm.updateSettings(st.copy(arcStartDwellS = it.coerceIn(0.0, 5.0))) }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            NumberField("Crater fill", st.craterS, Modifier.weight(1f)) { vm.updateSettings(st.copy(craterS = it.coerceIn(0.0, 5.0))) }
+            NumberField("Gas post-flow", st.postFlowS, Modifier.weight(1f)) { vm.updateSettings(st.copy(postFlowS = it.coerceIn(0.0, 5.0))) }
+        }
+        if (st.arcOkDiIndex <= 0) Text("Strongly recommended: wire the welder's 'arc OK / current flowing' signal to a DI. Without it the app cannot tell that the arc failed or went out.",
+            fontSize = 12.sp, color = Color(0xFFFF8A80), modifier = Modifier.padding(top = 4.dp))
+    }
+    if (st.weldControl == WeldControl.WELDING_KIT) Section("Welding kit template program") {
         Text("Arcs are struck only by the JAKA welding kit, inside a template program on the controller. The app writes the taught points and task numbers into user-defined system variables, then runs the program once per seam. See SETUP_GUIDE.md.",
             fontSize = 12.sp, color = Color.LightGray)
         OutlinedTextField(st.templateProgram, { vm.updateSettings(st.copy(templateProgram = it.trim())) },
@@ -313,7 +351,16 @@ private fun WeldScreen(vm: WeldViewModel) {
         Spacer(Modifier.height(4.dp))
         NumberSelector("S", vm.selSeam, marked = { s -> vm.programs[vm.selProgram].seams[s].isComplete() }) { vm.selSeam = it }
     }
-    Section("Welding parameters  P${vm.selProgram + 1} S${vm.selSeam + 1}  (${if (jobMode) "JOB" else "Program"} welding)") {
+    val direct = vm.settings.weldControl == WeldControl.DIRECT_IO
+    if (direct) Section("Welding parameters  P${vm.selProgram + 1} S${vm.selSeam + 1}  (direct IO)") {
+        NumberField("Weld travel speed mm/s", seam.weldSpeed, Modifier.fillMaxWidth()) { v -> vm.updateSeam { it.copy(weldSpeed = v.coerceIn(0.1, 500.0)) } }
+        if (vm.settings.aoCurrentIndex > 0 || vm.settings.aoVoltageIndex > 0) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (vm.settings.aoCurrentIndex > 0) NumberField("Wire/current AO (V)", seam.aoCurrent, Modifier.weight(1f)) { v -> vm.updateSeam { it.copy(aoCurrent = v.coerceIn(0.0, 10.0)) } }
+            if (vm.settings.aoVoltageIndex > 0) NumberField("Voltage AO (V)", seam.aoVoltage, Modifier.weight(1f)) { v -> vm.updateSeam { it.copy(aoVoltage = v.coerceIn(0.0, 10.0)) } }
+        }
+        Text("Current and voltage are set on the welder itself unless you wired its analog inputs to the cabinet AOs (Setup). Analog values are the volts sent to the welder interface; check its scaling.",
+            fontSize = 12.sp, color = Color.LightGray)
+    } else Section("Welding parameters  P${vm.selProgram + 1} S${vm.selSeam + 1}  (${if (jobMode) "JOB" else "Program"} welding)") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             IntField(if (jobMode) "JOB task no." else "Arc start / weld task", seam.weldTask, Modifier.weight(1f)) { v -> vm.updateSeam { it.copy(weldTask = v) } }
             if (!jobMode) IntField("Arc end task", seam.arcEndTask, Modifier.weight(1f)) { v -> vm.updateSeam { it.copy(arcEndTask = v) } }
@@ -322,7 +369,7 @@ private fun WeldScreen(vm: WeldViewModel) {
             IntField("Weave task (0 = off)", seam.weaveTask, Modifier.weight(1f)) { v -> vm.updateSeam { it.copy(weaveTask = v) } }
             NumberField("Weld speed mm/s", seam.weldSpeed, Modifier.weight(1f)) { v -> vm.updateSeam { it.copy(weldSpeed = v.coerceIn(0.1, 500.0)) } }
         }
-        Text("Task numbers refer to the tasks set up in the welding kit (Program/JOB parameters, Weaving parameters, up to 50 each). Current, voltage and wire speed live in those tasks.",
+        Text("Task numbers refer to the tasks set up in the welding kit (Program/JOB parameters, Weaving parameters, up to 50 each).",
             fontSize = 12.sp, color = Color.LightGray)
     }
     Section("Run") {
@@ -333,7 +380,8 @@ private fun WeldScreen(vm: WeldViewModel) {
             Column(Modifier.weight(1f)) {
                 Text(if (vm.dryRun) "DRY RUN — no arc" else "WELD MODE — ARC WILL STRIKE",
                     fontWeight = FontWeight.Bold, color = if (vm.dryRun) Color.White else Color(0xFFFF8A80))
-                Text("Template program switches the welding kit to dry-run or weld mode from this flag.", fontSize = 11.sp, color = Color.LightGray)
+                Text(if (direct) "Dry run moves along the seam with gas and arc outputs left off." else "Template program switches the welding kit to dry-run or weld mode from this flag.",
+                    fontSize = 11.sp, color = Color.LightGray)
             }
             Switch(!vm.dryRun, { vm.dryRun = !it }, enabled = !vm.running)
         }
@@ -341,7 +389,7 @@ private fun WeldScreen(vm: WeldViewModel) {
         val ready = vm.connected && !vm.running
         ButtonRow {
             PadButton("Path check (motion only)", Modifier.weight(1f), enabled = ready && seam.isComplete()) { vm.pathCheck() }
-            PadButton("Check variables", Modifier.weight(1f), enabled = ready) { vm.testVariables() }
+            if (!direct) PadButton("Check variables", Modifier.weight(1f), enabled = ready) { vm.testVariables() }
         }
         ButtonRow {
             PadButton("Run this seam", Modifier.weight(1f), enabled = ready && seam.isComplete(), color = if (vm.dryRun) Ok else Danger) { vm.runProgram(false) }

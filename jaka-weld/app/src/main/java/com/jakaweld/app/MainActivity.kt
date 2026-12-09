@@ -16,8 +16,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        // Never leave a continuous jog running when the app loses focus.
-        vm.jogRelease()
+        // Never leave a jog or a weld running when the app loses focus (e.g. headset taken off).
+        vm.onAppPaused()
         super.onPause()
     }
 }

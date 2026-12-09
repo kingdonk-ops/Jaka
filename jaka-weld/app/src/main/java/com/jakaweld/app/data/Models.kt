@@ -25,6 +25,9 @@ data class Seam(
     /** Travel speed while welding, mm/s (kit max 500). */
     val weldSpeed: Double = 6.0,
     val include: Boolean = true,
+    /** Direct IO: analog command to the welder (volts at the AO), e.g. wire speed/current and voltage trim. */
+    val aoCurrent: Double = 0.0,
+    val aoVoltage: Double = 0.0,
 ) {
     fun isComplete(): Boolean {
         val needed = mutableListOf(PointKind.SAFE1, PointKind.START, PointKind.END, PointKind.SAFE2)
@@ -36,6 +39,10 @@ data class Seam(
 data class WeldProgram(val seams: List<Seam> = List(9) { Seam() })
 
 enum class PoseFormat { POSE_VARIABLE, SIX_NUMBERS }
+
+/** DIRECT_IO: the app drives a hardwired welder through cabinet IO (no Coboπ needed).
+ *  WELDING_KIT: the app runs a JAKA welding-kit template program (needs Coboπ + licence). */
+enum class WeldControl { DIRECT_IO, WELDING_KIT }
 
 data class AppSettings(
     val host: String = "10.5.5.100",   // usual address on the cabinet Wi-Fi / LAN1
@@ -54,6 +61,17 @@ data class AppSettings(
     val wireFeedDoType: Int = 0, val wireFeedDoIndex: Int = 0,
     val wireRetractDoType: Int = 0, val wireRetractDoIndex: Int = 0,
     val watchdogMs: Int = 1000,
+    val weldControl: WeldControl = WeldControl.DIRECT_IO,
+    // Direct IO welding. index 0 = not configured.
+    val arcDoType: Int = 0, val arcDoIndex: Int = 0,
+    val arcOkDiType: Int = 0, val arcOkDiIndex: Int = 0,
+    val aoCurrentType: Int = 0, val aoCurrentIndex: Int = 0,
+    val aoVoltageType: Int = 0, val aoVoltageIndex: Int = 0,
+    val preFlowS: Double = 0.5,
+    val arcOkTimeoutS: Double = 2.0,
+    val arcStartDwellS: Double = 0.2,
+    val craterS: Double = 0.3,
+    val postFlowS: Double = 1.0,
 )
 
 /** Simple persistence in SharedPreferences as JSON. */
@@ -81,6 +99,16 @@ class Store(context: Context) {
                 wireFeedDoType = o.optInt("wireFeedDoType", 0), wireFeedDoIndex = o.optInt("wireFeedDoIndex", 0),
                 wireRetractDoType = o.optInt("wireRetractDoType", 0), wireRetractDoIndex = o.optInt("wireRetractDoIndex", 0),
                 watchdogMs = o.optInt("watchdogMs", d.watchdogMs),
+                weldControl = runCatching { WeldControl.valueOf(o.optString("weldControl")) }.getOrDefault(d.weldControl),
+                arcDoType = o.optInt("arcDoType", 0), arcDoIndex = o.optInt("arcDoIndex", 0),
+                arcOkDiType = o.optInt("arcOkDiType", 0), arcOkDiIndex = o.optInt("arcOkDiIndex", 0),
+                aoCurrentType = o.optInt("aoCurrentType", 0), aoCurrentIndex = o.optInt("aoCurrentIndex", 0),
+                aoVoltageType = o.optInt("aoVoltageType", 0), aoVoltageIndex = o.optInt("aoVoltageIndex", 0),
+                preFlowS = o.optDouble("preFlowS", d.preFlowS),
+                arcOkTimeoutS = o.optDouble("arcOkTimeoutS", d.arcOkTimeoutS),
+                arcStartDwellS = o.optDouble("arcStartDwellS", d.arcStartDwellS),
+                craterS = o.optDouble("craterS", d.craterS),
+                postFlowS = o.optDouble("postFlowS", d.postFlowS),
             )
         } catch (e: Exception) { AppSettings() }
     }
@@ -96,6 +124,13 @@ class Store(context: Context) {
             .put("wireFeedDoType", s.wireFeedDoType).put("wireFeedDoIndex", s.wireFeedDoIndex)
             .put("wireRetractDoType", s.wireRetractDoType).put("wireRetractDoIndex", s.wireRetractDoIndex)
             .put("watchdogMs", s.watchdogMs)
+            .put("weldControl", s.weldControl.name)
+            .put("arcDoType", s.arcDoType).put("arcDoIndex", s.arcDoIndex)
+            .put("arcOkDiType", s.arcOkDiType).put("arcOkDiIndex", s.arcOkDiIndex)
+            .put("aoCurrentType", s.aoCurrentType).put("aoCurrentIndex", s.aoCurrentIndex)
+            .put("aoVoltageType", s.aoVoltageType).put("aoVoltageIndex", s.aoVoltageIndex)
+            .put("preFlowS", s.preFlowS).put("arcOkTimeoutS", s.arcOkTimeoutS)
+            .put("arcStartDwellS", s.arcStartDwellS).put("craterS", s.craterS).put("postFlowS", s.postFlowS)
         prefs.edit().putString("settings", o.toString()).apply()
     }
 
@@ -122,6 +157,7 @@ class Store(context: Context) {
                 JSONObject().put("points", pts).put("arc", s.arc).put("weldTask", s.weldTask)
                     .put("arcEndTask", s.arcEndTask).put("weaveTask", s.weaveTask)
                     .put("weldSpeed", s.weldSpeed).put("include", s.include)
+                    .put("aoCurrent", s.aoCurrent).put("aoVoltage", s.aoVoltage)
             )
         }
         return JSONObject().put("seams", seams)
@@ -141,6 +177,7 @@ class Store(context: Context) {
                     points = map, arc = s.optBoolean("arc"), weldTask = s.optInt("weldTask", 1),
                     arcEndTask = s.optInt("arcEndTask", 1), weaveTask = s.optInt("weaveTask", 0),
                     weldSpeed = s.optDouble("weldSpeed", 6.0), include = s.optBoolean("include", true),
+                    aoCurrent = s.optDouble("aoCurrent", 0.0), aoVoltage = s.optDouble("aoVoltage", 0.0),
                 )
             }
         })

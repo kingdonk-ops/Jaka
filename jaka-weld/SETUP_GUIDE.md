@@ -18,7 +18,9 @@ An Android app that does on a phone or tablet what the JAKA welding control stic
 
 * **Port 10001** carries commands: power, enable, jog, moveL/moveC, load/run/pause/stop program, set DO, and read/write user-defined system variables. Only one client can hold this port. A second client takes it over from the first, but the Coboπ app can stay connected.
 * **Port 10000** is the controller's status stream (pose, joints, enable, E-stop, IO, errors). The app shows it live.
-* **The welding kit commands are not part of the TCP/IP protocol.** Arc start, weaving, multi-pass and seam tracking only run inside a Coboπ program. So the app never switches the arc on by itself. It writes the taught seam into system variables, then runs one **template program** on the controller. That program uses the welding-kit commands and reads its points and task numbers from those variables. If the phone disconnects, the controller still controls the arc.
+* There are two ways to weld:
+  * **Direct IO (default, no Coboπ needed):** the app moves the torch and switches a hardwired welder through the cabinet's digital I/O. See section 3A.
+  * **JAKA welding kit:** the kit's commands (arc start, weaving, multi-pass, seam tracking) are not part of the TCP/IP protocol and only run inside a Coboπ program. The app writes the taught seam into system variables and runs a **template program** on the controller. See section 3B.
 
 ## 2. What the app does
 
@@ -36,7 +38,44 @@ An Android app that does on a phone or tablet what the JAKA welding control stic
 
 Weld parameters such as current, voltage, wire speed, arc start/end delays, weave pattern and width are kept in the welding kit's task tables. Up to 50 tasks are allowed of each kind. The app picks the task numbers. It does not copy the kit's parameter screens.
 
-## 3. Controller setup (one time)
+## 3A. Direct IO welding: no Coboπ, everything from the app or headset
+
+Choose this in **Setup → How the welder is controlled → Direct IO**. It is the default. You don't need Coboπ, the welding kit, variables or a template program. The app moves the torch, and it switches the welder on and off through the control cabinet's digital I/O.
+
+### What you need
+* A MIG/MAG welder with a **hardwired robot or automation interface**: an arc-start (torch trigger) input, and ideally an "arc OK / current flowing" output. Many industrial welders have this as an option card. A manual welder can work by wiring a relay across the torch-trigger contacts.
+* Relays/wiring from the JAKA cabinet DO and DI terminals (24 V) to the welder interface. Use the cabinet I/O pinout in the Hardware User Manual, and the welder's interface manual.
+
+| Signal | Cabinet IO | Purpose |
+|---|---|---|
+| Arc start | DO (via relay) | Welder trigger: on = weld |
+| Gas valve | DO (optional) | Pre-flow / post-flow, if the welder doesn't handle gas itself |
+| Arc OK | DI | Welder says current is flowing. The app waits for it before moving, and stops if it drops |
+| Wire speed / voltage | AO 0–10 V (optional) | Only if the welder has analog command inputs. Otherwise set them on the welder |
+
+Enter the channel numbers under **Setup → Direct IO welder wiring**, then use **Monitor** and the Jog tab's **Gas test** button to check the outputs. Check them first with the welder **switched off**, or with a test lamp in place of the welder.
+
+### Sequence per seam
+Safe point 1 → approach start → gas pre-flow → **arc start** → wait for arc OK → dwell → weld move at weld speed → crater fill → **arc off** → gas post-flow → retract to safe point 2.
+
+In DRY RUN the arc and gas outputs stay off, and the torch only moves along the seam.
+
+### Fail-safes in the app
+* STOP, any error, E-stop, protective stop, a lost arc-OK signal, lost robot status, or the app going to the background (headset off, Meta button) all switch **arc, gas and wire outputs off** and stop motion.
+* If the command link has dropped, the app reconnects once and retries switching the outputs off.
+
+### ⚠️ The hardware interlock you must add
+The arc is switched by an output the app sets over Wi-Fi. If the Wi-Fi drops completely mid-weld, the controller's network watchdog stops the robot. But the JAKA V3 controller **does not switch outputs off** when the link is lost, so the arc could keep burning in one spot. You must therefore:
+1. **Wire the arc-start relay through the robot E-stop / safety circuit**, so the robot or cabinet E-stop always cuts the welder trigger. Use a safety-rated relay, not just a software output.
+2. Keep a **physical E-stop within reach** of whoever is wearing the headset, or have a second person on it.
+3. Use a welder that stops the arc when the trigger opens. Its own "trigger lost" behaviour is your last line of defence.
+
+Weld only with proper PPE, screens, fume extraction and fire watch, like any robotic welding cell. Wearing a headset doesn't protect your eyes from the arc if the passthrough cameras are your only view. Keep a welding-grade screen between you and the arc.
+
+---
+
+## 3B. Controller setup for the JAKA welding kit (only if you have Coboπ + licence)
+
 
 ### 3.1 Requirements (from the Welding Kit manual)
 * Controller 1.7.2.40 or later (x64), Coboπ 2.1.4 or later, welding kit v3_1_6 installed, switched on in JCApp and **licensed**
@@ -96,15 +135,15 @@ Save it, then enter the same file name in the app's Setup. Trajectory files use 
 * On connect, the app sets the controller's network-exception handling to **stop the program** if the link drops (Setup, "Network watchdog ms").
   Per the V3 protocol, this handler stops motion but **does not yet switch DOs off**. That is the reason the app never drives the arc output directly.
 
-## 5. First-run checklist
-1. Setup: enter the IP and press **Connect**. Robot info should appear and the status dot should turn colored.
-2. Press **Power ON**, then **Enable**. Set the **Tool ID** of the calibrated torch and reconnect.
+## 5. First-run checklist (direct IO)
+1. Use the control stick to power up the cabinet, power on and enable the robot, then **lock** the stick (orange) so the app can control it.
+2. Join the cabinet Wi-Fi from the phone or headset. In Setup, enter the IP (usually 10.5.5.100) and press **Connect**.
 3. Jog: check each axis at low speed. Releasing the button must stop the motion.
-4. Teach: on P1 S1, record Safe 1, Start, End and Safe 2.
-5. Weld: run **Path check** with no arc and watch the torch follow the seam.
-6. Weld: press **Test variables**. The log should show `wp_start = [...]`.
-7. **Run this seam** in DRY RUN. The template runs with no arc.
-8. Only after that, with PPE, screens and fume extraction in place, switch to WELD MODE.
+4. Setup → Direct IO welder wiring: enter the arc-start DO, gas DO and arc-OK DI. With the **welder switched off**, press **Gas test** and check the output lights on the cabinet.
+5. Teach: on P1 S1, record Safe 1, Start, End and Safe 2.
+6. Weld: run **Path check**, then **Run this seam** in DRY RUN, and watch the torch follow the seam.
+7. Test the hardware interlock: press the E-stop and confirm the welder trigger drops.
+8. Only then, with PPE, screens and fume extraction in place, switch to WELD MODE.
 
 ## 6. Safety
 * The **hardware E-stop** on the cabinet or teach pendant is the primary stop. Keep it within reach. The app's STOP button is a software stop sent over Wi-Fi.
