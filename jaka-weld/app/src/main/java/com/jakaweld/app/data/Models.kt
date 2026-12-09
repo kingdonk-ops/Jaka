@@ -38,7 +38,7 @@ data class WeldProgram(val seams: List<Seam> = List(9) { Seam() })
 enum class PoseFormat { POSE_VARIABLE, SIX_NUMBERS }
 
 data class AppSettings(
-    val host: String = "192.168.0.10",
+    val host: String = "10.5.5.100",   // usual address on the cabinet Wi-Fi / LAN1
     val toolId: Int = -1,            // -1 = leave unchanged
     val userId: Int = -1,
     val templateProgram: String = "weld_template.jks",

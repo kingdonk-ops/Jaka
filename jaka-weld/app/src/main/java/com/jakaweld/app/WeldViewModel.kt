@@ -40,6 +40,7 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
     var connecting by mutableStateOf(false); private set
     var status by mutableStateOf(RobotStatus()); private set
     var robotInfo by mutableStateOf(""); private set
+    var connectMessage by mutableStateOf(""); private set
     val logLines = mutableStateListOf<String>()
 
     // Control-stick style selections
@@ -100,9 +101,11 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
     fun connect() {
         if (connecting) return
         connecting = true
+        connectMessage = "Connecting to ${settings.host}…"
         viewModelScope.launch {
             try {
                 client.connect(settings.host)
+                connectMessage = "Connected"
                 connected = true
                 log("Connected to ${settings.host}:10001")
                 stream.start(settings.host, onStatus = { s -> status = s }, onError = { e -> viewModelScope.launch { log(e) } })
@@ -116,7 +119,14 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
                 if (settings.userId >= 0) runCatching { client.setUserId(settings.userId) }.onSuccess { log("User frame ${settings.userId} selected") }
             } catch (e: Exception) {
                 connected = false
-                log("Connect failed: ${e.message}")
+                val why = when (e) {
+                    is java.net.SocketTimeoutException -> "no answer from ${settings.host} (wrong IP, or this device is not on the robot network)"
+                    is java.net.ConnectException -> "${settings.host} refused the connection (cabinet still booting, or wrong device)"
+                    is java.net.NoRouteToHostException -> "no route to ${settings.host} (not on the robot network/subnet)"
+                    else -> e.message ?: e.toString()
+                }
+                connectMessage = "Connect failed: $why"
+                log("Connect failed: $why")
             } finally {
                 connecting = false
             }

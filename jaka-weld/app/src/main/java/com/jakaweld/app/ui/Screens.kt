@@ -106,12 +106,14 @@ private fun SetupScreen(vm: WeldViewModel) {
             value = st.host, onValueChange = { vm.updateSettings(st.copy(host = it.trim())) },
             label = { Text("Robot IP address") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
-        Text("Phone/tablet must be on the robot network (same subnet as the control cabinet). Uses TCP ports 10001 (commands) and 10000 (status).",
+        Text("Phone/tablet must be on the robot network (same subnet as the control cabinet). Cabinet Wi-Fi / LAN1 is usually 10.5.5.100. Uses TCP ports 10001 (commands) and 10000 (status).",
             fontSize = 12.sp, color = Color.LightGray, modifier = Modifier.padding(vertical = 6.dp))
         ButtonRow {
             PadButton(if (vm.connecting) "Connecting…" else "Connect", Modifier.weight(1f), enabled = !vm.connected && !vm.connecting, color = Ok) { vm.connect() }
             PadButton("Disconnect", Modifier.weight(1f), enabled = vm.connected) { vm.disconnect() }
         }
+        if (vm.connectMessage.isNotBlank()) Text(vm.connectMessage, fontSize = 13.sp,
+            color = if (vm.connectMessage.startsWith("Connect failed")) Danger else Amber, modifier = Modifier.padding(top = 4.dp))
         if (vm.robotInfo.isNotBlank()) Text(vm.robotInfo, fontSize = 12.sp, color = Color.LightGray)
     }
     Section("Power and enable") {
