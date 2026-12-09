@@ -5,7 +5,7 @@
 
 namespace tk {
 
-enum class Mode { Mirror, Twin };
+enum class Mode { Mirror, Grab };  // Grab: absolute target (the dragged robot head)
 
 class Limiter {
 public:
@@ -43,7 +43,7 @@ public:
             tR = R * c0_R.T() * t0_R;
             if (norm(tp - tgt_p) > cfg.max_jump_mm) { disengage(); return; }  // tracking glitch
         } else {
-            tp = p; tR = R;  // twin: absolute target from the virtual gizmo
+            tp = p; tR = R;  // grab: absolute target from the dragged head
         }
         tgt_p = clamp_workspace(tp);
         tgt_R = tR;
@@ -85,6 +85,54 @@ private:
     V3 c0_p, t0_p;
     M3 c0_R, t0_R;
     double last_rx = -1e9;
+};
+
+// Joint mode: moves one selected joint at a time, at a capped speed, inside the joint limits.
+class JointLimiter {
+public:
+    explicit JointLimiter(const Config& c) : cfg(c) {}
+
+    Joints cmd{};
+    bool engaged = false;
+
+    void reset(const Joints& q) {
+        cmd = q;
+        engaged = false;
+        need_release = true;
+        vel = 0;
+        last_rx = -1e9;
+    }
+
+    void disengage() { engaged = false; need_release = true; vel = 0; }
+
+    // vel_frac in -1..1 of joint_speed_deg_s for joint j (0..5).
+    void on_cmd(bool deadman, int j, double vel_frac, double now) {
+        last_rx = now;
+        if (!deadman) { engaged = false; need_release = false; vel = 0; return; }
+        if (need_release || j < 0 || j > 5) return;
+        engaged = true;
+        joint = j;
+        vel = std::clamp(vel_frac, -1.0, 1.0) * cfg.joint_speed_deg_s * kDeg;
+    }
+
+    void tick(double now, double dt) {
+        if (engaged && now - last_rx > cfg.timeout_s) disengage();
+        if (!engaged) return;
+        dt = std::min(dt, 0.05);
+        double m = cfg.joint_margin_deg * kDeg;
+        cmd[joint] = std::clamp(cmd[joint] + vel * dt, cfg.joint_limits[joint][0] + m, cfg.joint_limits[joint][1] - m);
+    }
+
+    // Distance in radians from the nearest limit of joint j (for the HUD).
+    double to_limit(int j) const {
+        return std::min(cmd[j] - cfg.joint_limits[j][0], cfg.joint_limits[j][1] - cmd[j]);
+    }
+
+private:
+    const Config& cfg;
+    bool need_release = true;
+    int joint = 0;
+    double vel = 0, last_rx = -1e9;
 };
 
 }  // namespace tk

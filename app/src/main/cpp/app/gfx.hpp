@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -206,7 +207,7 @@ inline void wrap(const std::string& s, size_t w, std::vector<std::string>& out, 
 
 struct Shader {
     GLuint prog = 0;
-    GLint u_mvp = -1, u_model = -1, u_color = -1, u_lit = -1, u_gamma = -1;
+    GLint u_mvp = -1, u_model = -1, u_color = -1, u_lit = -1, u_gamma = -1, u_eye = -1;
 
     static GLuint compile(GLenum type, const char* src, std::string& err) {
         GLuint s = glCreateShader(type);
@@ -221,15 +222,28 @@ struct Shader {
     bool init(std::string& err) {
         const char* vs = R"(#version 300 es
 layout(location=0) in vec3 p; layout(location=1) in vec3 n;
-uniform mat4 mvp; uniform mat4 model; out vec3 vn;
-void main() { vn = mat3(model) * n; gl_Position = mvp * vec4(p, 1.0); })";
+uniform mat4 mvp; uniform mat4 model; out vec3 vn; out vec3 wp;
+void main() { vn = mat3(model) * n; wp = (model * vec4(p, 1.0)).xyz; gl_Position = mvp * vec4(p, 1.0); })";
+        // lit: 0 = flat colour (text, glow), 1 = painted metal (Blinn-Phong + sky/ground ambient)
         const char* fs = R"(#version 300 es
 precision mediump float;
-in vec3 vn; uniform vec4 color; uniform float lit; uniform float gamma; out vec4 o;
+in vec3 vn; in vec3 wp; uniform vec4 color; uniform float lit; uniform float gamma; uniform vec3 eye; out vec4 o;
 void main() {
-  float d = max(dot(normalize(vn), normalize(vec3(0.3, 1.0, 0.5))), 0.0);
-  vec3 c = pow(color.rgb, vec3(gamma)) * mix(1.0, 0.35 + 0.65 * d, lit);
-  o = vec4(c * color.a, color.a);
+  vec3 base = pow(color.rgb, vec3(gamma));
+  vec3 c = base;
+  if (lit > 0.5) {
+    vec3 N = normalize(vn);
+    vec3 V = normalize(eye - wp);
+    if (dot(N, V) < 0.0) N = -N;  // meshes without consistent winding
+    vec3 L = normalize(vec3(0.35, 1.0, 0.45));
+    vec3 H = normalize(L + V);
+    float diff = max(dot(N, L), 0.0);
+    float spec = pow(max(dot(N, H), 0.0), 48.0) * 0.55;
+    float fill = max(dot(N, normalize(vec3(-0.6, 0.3, -0.7))), 0.0) * 0.25;
+    vec3 amb = mix(vec3(0.20, 0.19, 0.18), vec3(0.42, 0.45, 0.50), N.y * 0.5 + 0.5);
+    c = base * (amb + 0.75 * diff + fill) + vec3(spec);
+  }
+  o = vec4(c * color.a, color.a);  // premultiplied alpha
 })";
         prog = glCreateProgram();
         glAttachShader(prog, compile(GL_VERTEX_SHADER, vs, err));
@@ -243,6 +257,7 @@ void main() {
         u_color = glGetUniformLocation(prog, "color");
         u_lit = glGetUniformLocation(prog, "lit");
         u_gamma = glGetUniformLocation(prog, "gamma");
+        u_eye = glGetUniformLocation(prog, "eye");
         return err.empty();
     }
 
@@ -257,5 +272,36 @@ void main() {
         glDrawArrays(GL_TRIANGLES, 0, m.count);
     }
 };
+
+// Smooth shading for STL meshes: each corner gets the average normal of the faces around it that bend by less
+// than `crease_deg`, so curved housings look round while sharp edges stay sharp.
+inline void smooth_normals(std::vector<float>& v, float crease_deg = 35.f) {
+    size_t nv = v.size() / 6;
+    if (nv == 0 || nv > 9000000) return;
+    std::vector<std::pair<uint64_t, uint32_t>> keys(nv);
+    for (size_t i = 0; i < nv; i++) {
+        auto q = [&](int k) { return static_cast<uint64_t>(static_cast<int64_t>(std::lround(v[i * 6 + k] * 100.f)) & 0x1FFFFF); };
+        keys[i] = {(q(0) << 42) | (q(1) << 21) | q(2), static_cast<uint32_t>(i)};
+    }
+    std::sort(keys.begin(), keys.end());
+    float cmin = std::cos(crease_deg * 3.14159265f / 180.f);
+    std::vector<float> out(v);
+    for (size_t a = 0; a < nv;) {
+        size_t b = a;
+        while (b < nv && keys[b].first == keys[a].first) b++;
+        for (size_t i = a; i < b; i++) {
+            const float* ni = &v[keys[i].second * 6 + 3];
+            float s[3] = {0, 0, 0};
+            for (size_t j = a; j < b; j++) {
+                const float* nj = &v[keys[j].second * 6 + 3];
+                if (ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2] >= cmin) for (int k = 0; k < 3; k++) s[k] += nj[k];
+            }
+            float l = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+            if (l > 0) for (int k = 0; k < 3; k++) out[keys[i].second * 6 + 3 + k] = s[k] / l;
+        }
+        a = b;
+    }
+    v.swap(out);
+}
 
 }  // namespace gx

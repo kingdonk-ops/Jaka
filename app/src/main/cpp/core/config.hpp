@@ -9,60 +9,68 @@
 
 namespace tk {
 
-inline const char* kDefaultConfig = R"(# Quest JAKA teleop settings. Edit, then restart the app.
+inline const char* kDefaultConfig = R"(# Quest JAKA teleop settings. Edit, then restart the app (or use the setup panel: Menu button).
 # File lives on the headset at /sdcard/Android/data/com.questjaka.teleop/files/config.txt
 
 # ---------- connection ----------
 sim = 1                       # 1 = virtual arm only, no robot. Start here.
-robot_ip = 192.168.1.100      # JAKA controller (TCP/IP remote control must be enabled on it)
-cmd_port = 10001              # JAKA TCP command port
+robot_ip = 10.5.5.100         # JAKA controller address (see README "Connect over Wi-Fi")
+cmd_port = 10001              # JAKA TCP command port (only one client may use it)
 status_port = 10000           # JAKA TCP status port
-jaka_angle_unit = deg         # unit of rx ry rz and joint angles in JAKA's TCP protocol: deg or rad
+jaka_angle_unit = deg         # the V3 protocol uses degrees
 rate_hz = 125                 # JAKA servo cycle is 8 ms
+tool_id = -1                  # TCP (tool frame) to select on connect; -1 = keep the controller's current one
+watchdog_ms = 1000            # controller stops the program if the link drops this long; 0 = don't set
 
 # ---------- safety ----------
 max_lin_speed_mm_s = 150      # start slow; raise once you trust the setup
 max_ang_speed_deg_s = 45
+joint_speed_deg_s = 30        # Joint mode jog speed (robot limit 180)
+joint_margin_deg = 2          # Joint mode stops this far inside each joint limit
 timeout_s = 0.15              # app stops sending this long (paused, crashed) -> hold, trigger must be re-pressed
 status_timeout_s = 0.5        # no status from the robot this long -> E-STOP
 max_jump_mm = 80              # mirror mode: hand jumps more than this in one frame -> treat as tracking glitch
 mirror_scale = 1.0            # 0.5 = robot moves half as far as your hand
 ws_min = -700 -700 50         # workspace box, robot base frame, mm. Tighten to your cell!
 ws_max = 700 700 900
-max_reach_mm = 780            # from the shoulder (Zu 7 reach is ~819 mm)
+max_reach_mm = 780            # from the shoulder (Zu 7 reach is 819 mm)
 min_xy_mm = 150               # keep out of the column directly above the base
+servo_filter = 1              # controller-side smoothing of the servo stream (evens out Wi-Fi jitter)
 
-# ---------- Zu 7 model (display + simulation only; the real robot uses its own kinematics) ----------
-# Standard DH per joint: a_mm alpha_deg d_mm theta_offset_deg
-dh1 = 0     90 120.15 0
-dh2 = 360    0 0      0
-dh3 = 303.5  0 0      0
-dh4 = 0     90 115.01 0
-dh5 = 0     90 113.5  0
-dh6 = 0      0 107    0
+# ---------- Zu 7 model (display + simulation; with a real robot the controller's own values are used) ----------
+# JAKA convention, as get_dh_param reports it: alpha_deg a_mm d_mm offset_deg
+mdh1 = 0    0     120.15  0
+mdh2 = 90   0     0       0
+mdh3 = 0    360   0       0
+mdh4 = 0    303.5 -115.01 0
+mdh5 = 90   0     113.5   0
+mdh6 = -90  0     107     0
 joint_min = -360 -85 -175 -85 -360 -360
 joint_max =  360 265  175 265  360  360
-sim_start = 0 91.3 -105.2 103.9 -90 90   # degrees; tool pointing down, ~400 mm in front
+sim_start = -14.8 87 -91.3 94.3 90 -104.8  # degrees: tool pointing down, 450 mm in front
 
 # ---------- display ----------
 passthrough = 1               # see the real room
-show_skeleton = 1             # thin stick arm over the meshes (alignment check); set 0 once aligned
+show_skeleton = 0             # thin stick arm over the model (alignment check)
 )";
 
 struct Config {
     bool sim = true;
-    std::string robot_ip = "192.168.1.100";
+    std::string robot_ip = "10.5.5.100";
     int cmd_port = 10001, status_port = 10000;
     bool angles_in_deg = true;
     double rate_hz = 125;
     double max_lin_speed_mm_s = 150, max_ang_speed_deg_s = 45, timeout_s = 0.15, status_timeout_s = 0.5;
     double max_jump_mm = 80, mirror_scale = 1.0;
+    double joint_speed_deg_s = 30, joint_margin_deg = 2;
+    int tool_id = -1, watchdog_ms = 1000;
+    bool servo_filter = true;
     V3 ws_min{-700, -700, 50}, ws_max{700, 700, 900};
     double max_reach_mm = 780, min_xy_mm = 150;
     DHTable dh = zu7_dh();
     std::array<std::array<double, 2>, 6> joint_limits{};
     Joints sim_start{};
-    bool passthrough = true, show_skeleton = true;
+    bool passthrough = true, show_skeleton = false;
     std::vector<std::string> warnings;
 
     Config() { parse(kDefaultConfig); }
@@ -131,12 +139,18 @@ private:
         if (k == "ws_max") return rdv(v, ws_max);
         if (k == "max_reach_mm") return rdr(v, max_reach_mm, 1e-9, 1e9);
         if (k == "min_xy_mm") return rdr(v, min_xy_mm, 0, 1e9);
-        if (k.size() == 3 && k[0] == 'd' && k[1] == 'h' && k[2] >= '1' && k[2] <= '6') {
-            double a, al, d, off;
-            if (!(v >> a >> al >> d >> off)) return false;
-            dh[k[2] - '1'] = {a, al * kDeg, d, off * kDeg};
+        if (k.size() == 4 && k.compare(0, 3, "mdh") == 0 && k[3] >= '1' && k[3] <= '6') {
+            double al, a, d, off;
+            if (!(v >> al >> a >> d >> off)) return false;
+            dh[k[3] - '1'] = {al * kDeg, a, d, off * kDeg};
             return true;
         }
+        if (k.size() == 3 && k[0] == 'd' && k[1] == 'h' && k[2] >= '1' && k[2] <= '6') return true;  // old model format: ignored
+        if (k == "servo_filter") { if (!rd(v, b)) return false; servo_filter = b != 0; return true; }
+        if (k == "tool_id") { double t = 0; if (!rdr(v, t, -1, 15)) return false; tool_id = static_cast<int>(t); return true; }
+        if (k == "watchdog_ms") { double t = 0; if (!rdr(v, t, 0, 10000)) return false; watchdog_ms = static_cast<int>(t); return true; }
+        if (k == "joint_speed_deg_s") return rdr(v, joint_speed_deg_s, 1, 180);
+        if (k == "joint_margin_deg") return rdr(v, joint_margin_deg, 0, 20);
         std::array<double, 6> t;
         if (k == "joint_min") { if (!rd6(v, t)) return false; for (int i = 0; i < 6; i++) joint_limits[i][0] = t[i] * kDeg; return true; }
         if (k == "joint_max") { if (!rd6(v, t)) return false; for (int i = 0; i < 6; i++) joint_limits[i][1] = t[i] * kDeg; return true; }
@@ -144,5 +158,28 @@ private:
         return false;
     }
 };
+
+// Returns `text` with the line for `key` set to "key = value" (comment kept), or the line appended if missing.
+inline std::string set_config_value(const std::string& text, const std::string& key, const std::string& value) {
+    std::istringstream in(text);
+    std::string line, out;
+    bool done = false;
+    while (std::getline(in, line)) {
+        auto eq = line.find('='), hash = line.find('#');
+        if (!done && eq != std::string::npos && (hash == std::string::npos || eq < hash)) {
+            std::string k = line.substr(0, eq);
+            k.erase(0, k.find_first_not_of(" \t"));
+            k.erase(k.find_last_not_of(" \t\r") + 1);
+            if (k == key) {
+                std::string comment = hash == std::string::npos ? "" : "   " + line.substr(hash);
+                line = key + " = " + value + comment;
+                done = true;
+            }
+        }
+        out += line + "\n";
+    }
+    if (!done) out += key + " = " + value + "\n";
+    return out;
+}
 
 }  // namespace tk

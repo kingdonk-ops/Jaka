@@ -41,24 +41,28 @@ inline Pose operator*(const Pose& a, const Pose& b) { return {a.R * b.R, a.R * b
 
 constexpr double kDeg = M_PI / 180.0;
 
-struct DH { double a, alpha, d, offset; };  // a, d in mm; alpha, offset in rad
+// One row per joint i, in JAKA's (modified / Craig) DH convention, exactly as get_dh_param reports it:
+// frame i = frame i-1 * Rx(alpha) * Tx(a) * Rz(q_i + offset) * Tz(d).  a, d in mm; alpha, offset in rad.
+// Joint i turns about the z axis of frame i.
+struct DH { double alpha, a, d, offset; };
 using DHTable = std::array<DH, 6>;
 using Joints = std::array<double, 6>;
 using Frames = std::array<Pose, 7>;  // base, joint frames 1..6 (last = flange)
 
-// Nominal JAKA Zu 7, standard DH (values as used by the open-source libjaka crate). Verify against your robot:
-// the app logs how far this model is from the controller's reported TCP. Only the display/simulation uses it.
+// JAKA Zu 7. Checked against JAKA's STEP model: at all-zero joints the arm lies along +X at shoulder height
+// 120.15 mm, wrist offset +115.01 mm in Y, flange at (663.5, 8.01, 6.65) pointing -Y. With a real robot the
+// app reads the controller's own values (get_dh_param) and uses those instead.
 inline DHTable zu7_dh() {
-    return {{{0, 90 * kDeg, 120.15, 0}, {360, 0, 0, 0}, {303.5, 0, 0, 0},
-             {0, 90 * kDeg, 115.01, 0}, {0, 90 * kDeg, 113.5, 0}, {0, 0, 107.0, 0}}};
+    return {{{0, 0, 120.15, 0}, {90 * kDeg, 0, 0, 0}, {0, 360, 0, 0},
+             {0, 303.5, -115.01, 0}, {90 * kDeg, 0, 113.5, 0}, {-90 * kDeg, 0, 107.0, 0}}};
 }
 
 inline Pose dh_pose(const DH& h, double theta) {
     double ca = std::cos(h.alpha), sa = std::sin(h.alpha), ct = std::cos(theta), st = std::sin(theta);
     Pose P;
-    double r[3][3] = {{ct, -st * ca, st * sa}, {st, ct * ca, -ct * sa}, {0, sa, ca}};
+    double r[3][3] = {{ct, -st, 0}, {st * ca, ct * ca, -sa}, {st * sa, ct * sa, ca}};
     for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) P.R.m[i][j] = r[i][j];
-    P.p = {h.a * ct, h.a * st, h.d};
+    P.p = {h.a, -h.d * sa, h.d * ca};
     return P;
 }
 
@@ -67,6 +71,8 @@ inline Frames fk_frames(const Joints& q, const DHTable& dh) {
     for (int i = 0; i < 6; i++) f[i + 1] = f[i] * dh_pose(dh[i], q[i] + dh[i].offset);
     return f;
 }
+
+inline Pose inverse(const Pose& P) { M3 Rt = P.R.T(); return {Rt, Rt * (P.p * -1.0)}; }
 
 inline M3 exp_so3(V3 w) {
     double th = norm(w);
@@ -147,8 +153,8 @@ inline Joints ik(V3 p, const M3& R, Joints q, const DHTable& dh, const std::arra
         for (double v : e) en += v * v;
         if (en < 1e-12) break;
         double J[6][6];
-        for (int i = 0; i < 6; i++) {
-            V3 z = T[i].R.col(2), lin = cross(z, (pe - T[i].p) * 0.001);
+        for (int i = 0; i < 6; i++) {  // joint i+1 turns about z of frame i+1
+            V3 z = T[i + 1].R.col(2), lin = cross(z, (pe - T[i + 1].p) * 0.001);
             J[0][i] = lin.x; J[1][i] = lin.y; J[2][i] = lin.z; J[3][i] = z.x; J[4][i] = z.y; J[5][i] = z.z;
         }
         double A[6][6];
