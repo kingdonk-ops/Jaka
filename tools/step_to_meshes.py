@@ -75,6 +75,11 @@ def write_stl(path, tris):
         f.write(rec.tobytes())
 
 
+def static(cls, name):
+    """OCP 7 names static methods `name_s`; OCP 8 dropped the suffix for some of them."""
+    return getattr(cls, name + "_s", None) or getattr(cls, name)
+
+
 def read_parts(step_path, deflection):
     """Returns [(name, finish, triangles Nx3x3 in CAD assembly coords)]. Needs OCP (pip install cadquery-ocp)."""
     from OCP.BRep import BRep_Tool
@@ -109,19 +114,19 @@ def read_parts(step_path, deflection):
     if reader.ReadFile(step_path) != IFSelect_RetDone:
         raise ValueError(f"cannot read {step_path}")
     reader.Transfer(doc)
-    shapes = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
-    colors = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+    shapes = static(XCAFDoc_DocumentTool, "ShapeTool")(doc.Main())
+    colors = static(XCAFDoc_DocumentTool, "ColorTool")(doc.Main())
 
     def name_of(label):
         n = TDataStd_Name()
-        return n.Get().ToExtString() if label.FindAttribute(TDataStd_Name.GetID_s(), n) else ""
+        return n.Get().ToExtString() if label.FindAttribute(static(TDataStd_Name, "GetID")(), n) else ""
 
     def color_of(obj):
         """Colour of a shape or of a label; the label form is static in OCP 8, an instance method in OCP 7."""
         c = Quantity_Color()
         is_label = isinstance(obj, TDF_Label)
         for t in (XCAFDoc_ColorType.XCAFDoc_ColorSurf, XCAFDoc_ColorType.XCAFDoc_ColorGen):
-            calls = [lambda: XCAFDoc_ColorTool.GetColor_s(obj, t, c), lambda: colors.GetColor(obj, t, c)] if is_label \
+            calls = [lambda: static(XCAFDoc_ColorTool, "GetColor")(obj, t, c), lambda: colors.GetColor(obj, t, c)] if is_label \
                 else [lambda: colors.GetColor(obj, t, c)]
             for call in calls:
                 try:
@@ -135,15 +140,15 @@ def read_parts(step_path, deflection):
     out = []
 
     def mesh_part(name, label, trsf):
-        shape = XCAFDoc_ShapeTool.GetShape_s(label)
+        shape = static(XCAFDoc_ShapeTool, "GetShape")(label)
         BRepMesh_IncrementalMesh(shape, deflection, False, 0.35, True)
         part_rgb = color_of(label)
         by_finish = {}
         exp = TopExp_Explorer(shape, TopAbs_FACE)
         while exp.More():
-            face = TopoDS.Face_s(exp.Current())
+            face = static(TopoDS, "Face")(exp.Current())
             loc = TopLoc_Location()
-            tri = BRep_Tool.Triangulation_s(face, loc)
+            tri = static(BRep_Tool, "Triangulation")(face, loc)
             if tri is not None:
                 t = trsf.Multiplied(loc.Transformation())
                 pts = []
@@ -163,13 +168,13 @@ def read_parts(step_path, deflection):
             out.append((name, fin, np.concatenate(chunks)))
 
     def walk(label, trsf, inherited_name):
-        if XCAFDoc_ShapeTool.IsAssembly_s(label):
+        if static(XCAFDoc_ShapeTool, "IsAssembly")(label):
             comps = TDF_LabelSequence()
-            XCAFDoc_ShapeTool.GetComponents_s(label, comps, False)
+            static(XCAFDoc_ShapeTool, "GetComponents")(label, comps, False)
             for comp in labels(comps):
                 ref = TDF_Label()
-                XCAFDoc_ShapeTool.GetReferredShape_s(comp, ref)
-                loc = XCAFDoc_ShapeTool.GetLocation_s(comp)
+                static(XCAFDoc_ShapeTool, "GetReferredShape")(comp, ref)
+                loc = static(XCAFDoc_ShapeTool, "GetLocation")(comp)
                 nm = name_of(ref) or name_of(comp)
                 walk(ref, trsf.Multiplied(loc.Transformation()), nm if link_of(nm) is not None else inherited_name)
         else:
