@@ -90,7 +90,7 @@ def read_parts(step_path, deflection):
     from OCP.TopExp import TopExp_Explorer
     from OCP.TopLoc import TopLoc_Location
     from OCP.TopoDS import TopoDS
-    from OCP.XCAFDoc import XCAFDoc_ColorType, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+    from OCP.XCAFDoc import XCAFDoc_ColorTool, XCAFDoc_ColorType, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
     try:  # OCP 7.x
         from OCP.TDF import TDF_LabelSequence
@@ -117,10 +117,19 @@ def read_parts(step_path, deflection):
         return n.Get().ToExtString() if label.FindAttribute(TDataStd_Name.GetID_s(), n) else ""
 
     def color_of(obj):
+        """Colour of a shape or of a label; the label form is static in OCP 8, an instance method in OCP 7."""
         c = Quantity_Color()
+        is_label = isinstance(obj, TDF_Label)
         for t in (XCAFDoc_ColorType.XCAFDoc_ColorSurf, XCAFDoc_ColorType.XCAFDoc_ColorGen):
-            if colors.GetColor(obj, t, c):
-                return (c.Red(), c.Green(), c.Blue())
+            calls = [lambda: XCAFDoc_ColorTool.GetColor_s(obj, t, c), lambda: colors.GetColor(obj, t, c)] if is_label \
+                else [lambda: colors.GetColor(obj, t, c)]
+            for call in calls:
+                try:
+                    if call():
+                        return (c.Red(), c.Green(), c.Blue())
+                    break
+                except (TypeError, AttributeError):
+                    continue
         return None
 
     out = []
