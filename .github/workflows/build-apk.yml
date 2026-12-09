@@ -1,0 +1,39 @@
+name: Build APK
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Safety and protocol tests
+        run: |
+          cd tests
+          g++ -std=c++17 -O2 -pthread -I../app/src/main/cpp/core test_core.cpp ../app/src/main/cpp/core/robot.cpp -o test_core && ./test_core
+          g++ -std=c++17 -O2 -Istubs -I../app/src/main/cpp/core -I../app/src/main/cpp/app test_app_math.cpp -o test_app_math && ./test_app_math
+          python -m pip install --quiet numpy && python test_urdf_to_meshes.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quest-jaka-teleop-apk
+          path: app/build/outputs/apk/debug/app-debug.apk

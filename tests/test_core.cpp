@@ -1,0 +1,258 @@
+// Tests the headset's safety/kinematics/protocol core on a PC, against a fake JAKA controller.
+// Build & run:  g++ -std=c++17 -O2 -pthread -I../app/src/main/cpp/core test_core.cpp ../app/src/main/cpp/core/robot.cpp -o t && ./t
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <random>
+#include <thread>
+#include <vector>
+
+#include "jaka_protocol.hpp"
+#include "robot.hpp"
+
+using namespace tk;
+#define CHECK(c) do { if (!(c)) { std::printf("FAILED line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
+
+static void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+
+template <class F> static bool wait_for(F f, double s) {
+    double end = now_s() + s;
+    while (now_s() < end) { if (f()) return true; sleep_ms(5); }
+    return false;
+}
+
+// ---------- fake JAKA controller ----------
+struct FakeJaka {
+    int cmd_port = 0, status_port = 0;
+    std::atomic<bool> run{true}, push_status{true}, fail_servo{false};
+    std::mutex m;
+    std::vector<std::string> cmds;  // every cmdName received, in order
+    std::string last_servo;
+    double q_deg[6] = {0, 91.3, -105.2, 103.9, -90, 90};
+    double tcp[6] = {400, -115, 300, 180, 0, 0};  // mm, deg
+    int lfd_c, lfd_s;
+    std::thread tc, ts;
+
+    static int listen_any(int& port) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        bind(fd, (sockaddr*)&a, sizeof a);
+        listen(fd, 4);
+        socklen_t l = sizeof a;
+        getsockname(fd, (sockaddr*)&a, &l);
+        port = ntohs(a.sin_port);
+        return fd;
+    }
+
+    FakeJaka() {
+        lfd_c = listen_any(cmd_port);
+        lfd_s = listen_any(status_port);
+        tc = std::thread([this] {
+            while (run) {
+                int fd = accept(lfd_c, nullptr, nullptr);
+                if (fd < 0) return;
+                std::string buf, obj;
+                char tmp[4096];
+                ssize_t n;
+                while ((n = recv(fd, tmp, sizeof tmp, 0)) > 0) {
+                    buf.append(tmp, n);
+                    while (pop_json_object(buf, obj)) {
+                        std::string name = json_string(obj, "cmdName");
+                        bool bad = name == "servo_p" && fail_servo;
+                        {
+                            std::lock_guard<std::mutex> g(m);
+                            cmds.push_back(name == "servo_move" ? name + json_string(obj, "relFlag") : name);
+                            if (name == "servo_p") last_servo = obj;
+                        }
+                        std::string r = "{\"cmdName\":\"" + name + "\",\"errorCode\":\"" + (bad ? "1" : "0") +
+                                        "\",\"errorMsg\":\"" + (bad ? "joint limit" : "") + "\"}";
+                        send(fd, r.data(), r.size(), MSG_NOSIGNAL);
+                    }
+                }
+                close(fd);
+            }
+        });
+        ts = std::thread([this] {
+            while (run) {
+                int fd = accept(lfd_s, nullptr, nullptr);
+                if (fd < 0) return;
+                while (run) {
+                    if (push_status) {
+                        char b[512];
+                        std::snprintf(b, sizeof b,
+                                      "{\"len\":1,\"joint_actual_position\":[%f,%f,%f,%f,%f,%f],\"x\":{\"s\":\"a}b\"},"
+                                      "\"actual_position\":[%f,%f,%f,%f,%f,%f],\"emergency_stop\":0,\"protective_stop\":0}",
+                                      q_deg[0], q_deg[1], q_deg[2], q_deg[3], q_deg[4], q_deg[5],
+                                      tcp[0], tcp[1], tcp[2], tcp[3], tcp[4], tcp[5]);
+                        if (send(fd, b, std::strlen(b), MSG_NOSIGNAL) < 0) break;
+                    }
+                    sleep_ms(8);
+                }
+                close(fd);
+            }
+        });
+    }
+    ~FakeJaka() {
+        run = false;
+        shutdown(lfd_c, SHUT_RDWR); shutdown(lfd_s, SHUT_RDWR);
+        close(lfd_c); close(lfd_s);
+        tc.join(); ts.join();
+    }
+    std::vector<std::string> log() { std::lock_guard<std::mutex> g(m); return cmds; }
+    int count(const std::string& c) { int n = 0; for (auto& s : log()) n += s == c; return n; }
+};
+
+int main() {
+    std::mt19937 rng(0);
+    std::uniform_real_distribution<double> U(-3, 3), small(-0.05, 0.05);
+
+    // ---- config ----
+    Config cfg;
+    CHECK(cfg.warnings.empty());
+    CHECK(cfg.sim && cfg.cmd_port == 10001 && std::fabs(cfg.joint_limits[1][1] - 265 * kDeg) < 1e-9);
+    { Config c; c.parse("max_lin_speed_mm_s = abc\nfoo = 1\nrate_hz = 5\nnonsense\nws_min = 1 2 3\n"); CHECK(c.warnings.size() == 4 && c.ws_min.z == 3 && c.rate_hz == 125); }
+
+    // ---- rotations ----
+    for (int k = 0; k < 300; k++) {
+        double rx = U(rng), ry = U(rng) / 2.2, rz = U(rng);
+        M3 R = rpy_to_R(rx, ry, rz), R2;
+        V3 e = R_to_rpy(R);
+        R2 = rpy_to_R(e.x, e.y, e.z);
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) CHECK(std::fabs(R.m[i][j] - R2.m[i][j]) < 1e-9);
+        V3 w{U(rng), U(rng), U(rng)};
+        if (norm(w) > 3.1) continue;
+        M3 A = exp_so3(w), B = exp_so3(log_so3(A));
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) CHECK(std::fabs(A.m[i][j] - B.m[i][j]) < 1e-6);
+    }
+    { M3 A = exp_so3({M_PI - 1e-8, 0, 0}), B = exp_so3(log_so3(A)); CHECK(std::fabs(A.m[1][1] - B.m[1][1]) < 1e-6); }
+    { M3 A = rpy_to_R(0.3, M_PI / 2, 1.0); V3 e = R_to_rpy(A); M3 B = rpy_to_R(e.x, e.y, e.z); CHECK(std::fabs(A.m[0][1] - B.m[0][1]) < 1e-9); }
+
+    // ---- IK tracks small moves ----
+    Joints q = cfg.sim_start;
+    for (int k = 0; k < 300; k++) {
+        Joints g = q;
+        for (auto& v : g) v += small(rng);
+        Pose T = fk_frames(g, cfg.dh)[6];
+        q = ik(T.p, T.R, q, cfg.dh, cfg.joint_limits);
+        CHECK(norm(fk_frames(q, cfg.dh)[6].p - T.p) < 0.1);
+    }
+    { Pose T = fk_frames(cfg.sim_start, cfg.dh)[6]; CHECK(T.R.m[2][2] < -0.99 && T.p.x > 350); }  // sim starts tool-down
+
+    // ---- limiter ----
+    {
+        Pose p0 = fk_frames(cfg.sim_start, cfg.dh)[6];
+        Limiter L(cfg);
+        L.reset(p0.p, p0.R);
+        double dt = 1 / cfg.rate_hz, t = 0;
+        auto step = [&](Mode m, bool d, V3 p, const M3& R) { t += dt; L.on_cmd(m, d, p, R, t); L.tick(t, dt); };
+        V3 hand{0, 0, 1000};
+        step(Mode::Mirror, true, hand + V3{100, 0, 0}, p0.R);
+        CHECK(norm(L.cmd_p - p0.p) < 1e-9 && !L.engaged);  // must release trigger first
+        step(Mode::Mirror, false, hand, p0.R);
+        step(Mode::Mirror, true, hand, p0.R);
+        CHECK(L.engaged && norm(L.cmd_p - p0.p) < 1e-9);  // clutching in doesn't move
+        step(Mode::Mirror, true, hand + V3{50, 0, 0}, p0.R);
+        CHECK(norm(L.cmd_p - p0.p) <= cfg.max_lin_speed_mm_s * dt + 1e-9);
+        step(Mode::Mirror, true, hand + V3{500, 0, 0}, p0.R);
+        CHECK(!L.engaged);  // glitch latches
+        step(Mode::Mirror, true, hand + V3{50, 0, 0}, p0.R);
+        CHECK(!L.engaged);
+        step(Mode::Mirror, false, hand, p0.R);
+        step(Mode::Mirror, true, hand, p0.R);
+        CHECK(L.engaged);
+        V3 before = L.cmd_p;
+        t += cfg.timeout_s + 0.01;
+        L.tick(t, dt);
+        CHECK(!L.engaged && norm(before - L.cmd_p) < 1e-9);  // headset silent -> hold
+        step(Mode::Twin, false, p0.p, p0.R);
+        for (int k = 0; k < 4000; k++) step(Mode::Twin, true, {5000, 0, -500}, p0.R);
+        for (int i = 0; i < 3; i++) CHECK(L.cmd_p[i] >= cfg.ws_min[i] - 1e-6 && L.cmd_p[i] <= cfg.ws_max[i] + 1e-6);
+        CHECK(norm(L.cmd_p - V3{0, 0, cfg.dh[0].d}) <= cfg.max_reach_mm + 1e-6);
+        M3 Rb = L.cmd_R, goal = exp_so3({0, 0, M_PI / 2}) * p0.R;
+        step(Mode::Twin, true, L.cmd_p, goal);
+        CHECK(norm(log_so3(L.cmd_R * Rb.T())) <= cfg.max_ang_speed_deg_s * kDeg * dt + 1e-9);
+        CHECK(norm(L.clamp_workspace({0, 0, 400}) - V3{cfg.min_xy_mm, 0, 400}) < 1e-9);
+    }
+
+    // ---- controller, simulation ----
+    std::vector<std::string> logs;
+    std::mutex lm;
+    Logger log = [&](const std::string& s) { std::lock_guard<std::mutex> g(lm); logs.push_back(s); };
+    {
+        Controller C(cfg, log);
+        CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 1));
+        Pose p0 = fk_frames(cfg.sim_start, cfg.dh)[6];
+        V3 hand{0, 0, 1000};
+        C.on_cmd(Mode::Mirror, false, hand, p0.R);
+        for (int k = 0; k < 100; k++) { C.on_cmd(Mode::Mirror, true, hand + V3{0, 0, k * 0.5}, p0.R); sleep_ms(8); }
+        auto s = C.state();
+        CHECK(s.engaged && s.tcp.z > p0.p.z + 30);
+        CHECK(norm(s.frames[6].p - s.tcp) < 2);  // sim joints follow the command
+        C.estop("test");
+        CHECK(C.state().estop && !C.state().engaged);
+        C.reset();
+        CHECK(wait_for([&] { return !C.state().estop; }, 1));
+    }
+
+    // ---- controller, real protocol against fake JAKA ----
+    {
+        FakeJaka J;
+        Config c;
+        c.parse("sim = 0\nrobot_ip = 127.0.0.1\ncmd_port = " + std::to_string(J.cmd_port) + "\nstatus_port = " + std::to_string(J.status_port) + "\n");
+        CHECK(c.warnings.empty());
+        {
+            Controller C(c, log);
+            CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
+            auto L = J.log();
+            CHECK(L.size() >= 3 && L[0] == "power_on" && L[1] == "enable_robot" && L[2] == "servo_move1");
+            auto s = C.state();
+            CHECK(std::fabs(s.q[1] - 91.3 * kDeg) < 1e-6);                         // joints from status, deg -> rad
+            CHECK(norm(s.tcp - V3{400, -115, 300}) < 1e-6 && s.tcpR.m[2][2] < -0.999);  // start pose from status
+            CHECK(wait_for([&] { return J.count("servo_p") > 20; }, 1));        // streaming holds position
+            double v[6];
+            { std::lock_guard<std::mutex> g(J.m); CHECK(json_number_array(J.last_servo, "catPosition", v, 6)); }
+            CHECK(std::fabs(v[0] - 400) < 1e-3 && std::fabs(std::fabs(v[3]) - 180) < 1e-3);  // mm + degrees
+            J.fail_servo = true;  // controller rejects a command
+            CHECK(wait_for([&] { return C.state().estop; }, 1));
+            CHECK(C.state().msg.find("servo_p error 1") != std::string::npos);
+            CHECK(wait_for([&] { return J.count("servo_move0") >= 1; }, 1));   // left servo mode
+            J.fail_servo = false;
+            sleep_ms(50);
+            int sent = J.count("servo_p");
+            sleep_ms(100);
+            CHECK(J.count("servo_p") == sent);  // nothing sent while E-STOPped
+            C.reset();
+            CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
+            J.push_status = false;  // robot status stream dies
+            CHECK(wait_for([&] { return C.state().estop; }, 2));
+            CHECK(C.state().msg.find("no status") != std::string::npos);
+            J.push_status = true;
+            C.reset();
+            CHECK(wait_for([&] { return !C.state().estop; }, 3));
+        }
+        CHECK(J.log().back() == "stop_program");  // shutting the app down stops the robot
+    }
+
+    // ---- controller, robot unreachable ----
+    {
+        Config c;
+        c.parse("sim = 0\nrobot_ip = 127.0.0.1\ncmd_port = 1\nstatus_port = 2\n");
+        Controller C(c, log);
+        CHECK(wait_for([&] { return C.state().msg.find("cannot reach") != std::string::npos; }, 3));
+        CHECK(C.state().estop && !C.state().ready);
+    }
+
+    std::printf("all checks passed\n");
+    return 0;
+}
