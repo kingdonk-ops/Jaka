@@ -341,7 +341,7 @@ private fun WeldScreen(vm: WeldViewModel) {
         val ready = vm.connected && !vm.running
         ButtonRow {
             PadButton("Path check (motion only)", Modifier.weight(1f), enabled = ready && seam.isComplete()) { vm.pathCheck() }
-            PadButton("Test variables", Modifier.weight(1f), enabled = ready && seam.isComplete()) { vm.testVariables() }
+            PadButton("Check variables", Modifier.weight(1f), enabled = ready) { vm.testVariables() }
         }
         ButtonRow {
             PadButton("Run this seam", Modifier.weight(1f), enabled = ready && seam.isComplete(), color = if (vm.dryRun) Ok else Danger) { vm.runProgram(false) }

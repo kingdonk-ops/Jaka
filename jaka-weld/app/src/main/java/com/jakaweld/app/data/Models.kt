@@ -43,7 +43,7 @@ data class AppSettings(
     val userId: Int = -1,
     val templateProgram: String = "weld_template.jks",
     val varPrefix: String = "wp_",
-    val poseFormat: PoseFormat = PoseFormat.POSE_VARIABLE,
+    val poseFormat: PoseFormat = PoseFormat.SIX_NUMBERS,  // plain numbers in mm/deg: safest format
     val jobMode: Boolean = true,     // true = JOB welding, false = Program welding
     val linearJogSpeed: Double = 20.0,   // mm/s
     val rotJogSpeed: Double = 10.0,      // deg/s
@@ -71,7 +71,7 @@ class Store(context: Context) {
                 userId = o.optInt("userId", d.userId),
                 templateProgram = o.optString("templateProgram", d.templateProgram),
                 varPrefix = o.optString("varPrefix", d.varPrefix),
-                poseFormat = runCatching { PoseFormat.valueOf(o.optString("poseFormat")) }.getOrDefault(d.poseFormat),
+                poseFormat = runCatching { PoseFormat.valueOf(o.optString("poseFormat2")) }.getOrDefault(d.poseFormat),
                 jobMode = o.optBoolean("jobMode", d.jobMode),
                 linearJogSpeed = o.optDouble("linearJogSpeed", d.linearJogSpeed),
                 rotJogSpeed = o.optDouble("rotJogSpeed", d.rotJogSpeed),
@@ -89,7 +89,7 @@ class Store(context: Context) {
         val o = JSONObject()
             .put("host", s.host).put("toolId", s.toolId).put("userId", s.userId)
             .put("templateProgram", s.templateProgram).put("varPrefix", s.varPrefix)
-            .put("poseFormat", s.poseFormat.name).put("jobMode", s.jobMode)
+            .put("poseFormat2", s.poseFormat.name).put("jobMode", s.jobMode)
             .put("linearJogSpeed", s.linearJogSpeed).put("rotJogSpeed", s.rotJogSpeed)
             .put("approachSpeed", s.approachSpeed).put("travelJointSpeed", s.travelJointSpeed)
             .put("gasDoType", s.gasDoType).put("gasDoIndex", s.gasDoIndex)

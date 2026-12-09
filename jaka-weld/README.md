@@ -45,20 +45,25 @@ Weld parameters such as current, voltage, wire speed, arc start/end delays, weav
 * Program/JOB, weaving and other task tables set up in the welding kit
 
 ### 3.2 Create the user-defined system variables
-In Coboπ, create these **persistent user-defined system variables**. The names must match the app's variable prefix, which is `wp_` by default:
+In Coboπ, create these **user-defined system variables**. The names must match the app's prefix (default `wp_`) exactly. **All of them are type Number.**
 
-| Name | Type | Meaning |
-|---|---|---|
-| `wp_safe1` `wp_start` `wp_mid` `wp_end` `wp_safe2` | Pose | Taught points (mm, deg; torch TCP) |
-| `wp_arc` | Number | 1 = arc seam (MoveC through mid), 0 = straight |
-| `wp_weld_task` | Number | JOB task (JOB mode) or arc-start + weld task (Program mode) |
-| `wp_arc_end_task` | Number | Arc-end task (Program mode) |
-| `wp_weave_task` | Number | Weaving task, 0 = no weave |
-| `wp_speed` | Number | Weld travel speed, mm/s |
-| `wp_dry_run` | Number | 1 = dry run (no arc), 0 = weld |
-| `wp_prog`, `wp_seam` | Number | P and S numbers (for logging or branching) |
+| Names | Meaning |
+|---|---|
+| `wp_safe1_x` `wp_safe1_y` `wp_safe1_z` `wp_safe1_rx` `wp_safe1_ry` `wp_safe1_rz` | Safe point 1 (mm, degrees, torch TCP) |
+| the same six for `wp_start_…`, `wp_mid_…`, `wp_end_…`, `wp_safe2_…` | Weld start, weld mid (arc seams), weld end, safe point 2 |
+| `wp_arc` | 1 = arc seam (MoveC through mid), 0 = straight |
+| `wp_weld_task` | JOB task (JOB mode) or arc-start + weld task (Program mode) |
+| `wp_arc_end_task` | Arc-end task (Program mode) |
+| `wp_weave_task` | Weaving task, 0 = no weave |
+| `wp_speed` | Weld travel speed, mm/s |
+| `wp_dry_run` | 1 = dry run (no arc), 0 = weld |
+| `wp_prog`, `wp_seam` | P and S numbers |
 
-> If your controller won't accept pose values written over TCP, turn on **"Write poses as 6 numbers"** in Setup. Then create numeric variables `wp_start_x`, `wp_start_y`, `wp_start_z`, `wp_start_rx`, `wp_start_ry`, `wp_start_rz` (and the same for safe1, mid, end, safe2), and build the poses in the program with a calculate block.
+That makes 38 variables, all numbers, each starting at 0. In the template program, build each point from its six numbers (for example with a calculate/pose block: `[wp_start_x, wp_start_y, wp_start_z, wp_start_rx, wp_start_ry, wp_start_rz]`) before using it in MoveJ, MoveL or MoveC.
+
+**Check it from the app:** Weld tab → **Check variables**. The app asks the controller for every variable and lists any that are missing or the wrong type. Weld runs do the same check before anything moves.
+
+> Optional: Setup → turn off "Write poses as 6 numbers" to use five **Pose** variables (`wp_safe1` … `wp_safe2`) instead. The TCP/IP manual doesn't document the value format for pose variables, and the SDK manual says pose variables hold rotations in **radians**. Only use this mode after checking with Check variables and a Path check.
 
 ### 3.3 Build the template program `weld_template.jks`
 In Programming, open **Extend** and filter by `jaka_welding_kit`:

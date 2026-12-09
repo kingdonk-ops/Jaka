@@ -28,6 +28,8 @@ import java.util.Locale
 
 enum class JogFrame(val label: String, val coordMap: Int) { BASE("Base", 0), TOOL("Tool", 2), JOINT("Joint", 1) }
 
+private val AXES = listOf("x", "y", "z", "rx", "ry", "rz")
+
 class WeldViewModel(app: Application) : AndroidViewModel(app) {
     private val store = Store(app)
     val client = JakaClient()
@@ -265,6 +267,8 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
         if (list.isEmpty()) { log("No complete seams to run"); return }
         val mode = if (dryRun) "DRY RUN" else "WELD"
         startRun("$mode P${selProgram + 1}: ${list.size} seam(s)") {
+            runInfo = "Checking controller variables"
+            checkVariables()
             client.loadProgram(settings.templateProgram)
             for ((i, seam) in list) {
                 runInfo = "$mode  P${selProgram + 1} S${i + 1}: writing variables"
@@ -290,6 +294,42 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Every variable the template program needs, with the type the controller should report. */
+    private fun requiredVariables(): List<Pair<String, Int>> {
+        val px = settings.varPrefix
+        val list = mutableListOf<Pair<String, Int>>()
+        for (k in PointKind.values()) {
+            when (settings.poseFormat) {
+                PoseFormat.POSE_VARIABLE -> list += (px + k.key) to 3
+                PoseFormat.SIX_NUMBERS -> AXES.forEach { a -> list += "${px}${k.key}_$a" to 0 }
+            }
+        }
+        listOf("arc", "weld_task", "arc_end_task", "weave_task", "speed", "dry_run", "prog", "seam")
+            .forEach { list += (px + it) to 0 }
+        return list
+    }
+
+    /** Queries each variable; throws with a clear list of anything missing or of the wrong type. */
+    private suspend fun checkVariables(): Int {
+        val missing = mutableListOf<String>()
+        val wrongType = mutableListOf<String>()
+        val req = requiredVariables()
+        for ((alias, type) in req) {
+            val r = client.raw("query_user_defined_variable", mapOf("alias" to alias))
+            val code = r.opt("errorCode")?.toString() ?: "0"
+            if (code != "0") missing += alias
+            else if (r.has("type") && r.optInt("type", type) != type) wrongType += "$alias (is type ${r.optInt("type")}, needs $type)"
+        }
+        if (missing.isNotEmpty() || wrongType.isNotEmpty()) {
+            val sb = StringBuilder()
+            if (missing.isNotEmpty()) sb.append("Create these user-defined variables in Coboπ: ${missing.joinToString(", ")}. ")
+            if (wrongType.isNotEmpty()) sb.append("Wrong type: ${wrongType.joinToString(", ")}. ")
+            sb.append("(0 = Number, 3 = Pose)")
+            throw IllegalStateException(sb.toString())
+        }
+        return req.size
+    }
+
     private suspend fun writeSeamVariables(seamIdx: Int, seam: Seam) {
         val px = settings.varPrefix
         val pts = seam.points
@@ -307,23 +347,33 @@ class WeldViewModel(app: Application) : AndroidViewModel(app) {
         num(px + "seam", (seamIdx + 1).toDouble())
     }
 
-    private suspend fun num(alias: String, v: Double) = client.setUserVariable(alias, 0, v.toString())
-
-    private suspend fun writePose(alias: String, pose: List<Double>) {
-        when (settings.poseFormat) {
-            PoseFormat.POSE_VARIABLE -> client.setUserVariable(alias, 3, pose.joinToString(",", "[", "]"))
-            PoseFormat.SIX_NUMBERS -> listOf("x", "y", "z", "rx", "ry", "rz").forEachIndexed { i, s -> num("${alias}_$s", pose[i]) }
+    private suspend fun setVar(alias: String, type: Int, value: String) {
+        try {
+            client.setUserVariable(alias, type, value)
+        } catch (e: Exception) {
+            throw IllegalStateException("Writing '$alias' failed: ${e.message}")
         }
     }
 
-    /** Writes the current seam to the variables and reads one back, to check the template setup. */
-    fun testVariables() = act("Variable test") {
+    private suspend fun num(alias: String, v: Double) = setVar(alias, 0, v.toString())
+
+    private suspend fun writePose(alias: String, pose: List<Double>) {
+        when (settings.poseFormat) {
+            PoseFormat.POSE_VARIABLE -> setVar(alias, 3, pose.joinToString(",", "[", "]"))
+            PoseFormat.SIX_NUMBERS -> AXES.forEachIndexed { i, a -> num("${alias}_$a", pose[i]) }
+        }
+    }
+
+    /** Checks the variables exist, writes the current seam, and reads one back. */
+    fun testVariables() = startRun("Check variables") {
+        val n = checkVariables()
+        log("All $n variables found on the controller")
         val seam = currentSeam()
-        if (!seam.isComplete()) { log("Teach the seam first"); return@act }
+        if (!seam.isComplete()) { log("Teach the seam to test writing"); return@startRun }
         writeSeamVariables(selSeam, seam)
         val alias = settings.varPrefix + if (settings.poseFormat == PoseFormat.POSE_VARIABLE) "start" else "start_x"
         val r = client.getUserVariable(alias)
-        log("Variables written. $alias = ${r.opt("value")}")
+        log("Write OK. $alias = ${r.opt("value")}")
     }
 
     private fun startRun(name: String, block: suspend () -> Unit) {
