@@ -41,6 +41,8 @@ struct RobotStatus {
          soft_limit = false;
     int task_mode = -1, tool_id = -1, user_id = -1;
     std::string errcode, errmsg;
+    double push_age = -1;  // seconds since the last port-10000 status packet; -1 = none received
+    int push_ms = -1;      // the controller's port-10000 cycle, if it told us
 };
 
 class Robot {
@@ -109,6 +111,8 @@ private:
     void send_raw(const std::string& json);
     void cmd_reader();
     void status_reader();
+    void poller();
+    void on_poll_reply(const std::string& name, const std::string& obj);
     void wait_status(double timeout_s);
     void choose_model(const DHTable& reported, bool have_reported);
 
@@ -116,12 +120,12 @@ private:
     Logger log;
     int cmd_fd = -1, status_fd = -1;
     std::atomic<bool> running{false};
-    std::thread cmd_thread, status_thread;
+    std::thread cmd_thread, status_thread, poll_thread;
     std::mutex send_mtx, mtx;
     std::condition_variable cv;
     std::string waiting_for, reply;  // synchronous request() bookkeeping
     std::string fault_msg, robot_info, note;
-    double status_time = -1e9;
+    double status_time = -1e9, push_time = -1e9, q_time = -1e9, tcp_time = -1e9;
     Joints status_q{};
     Pose status_tcp;
     RobotStatus st;
@@ -175,6 +179,7 @@ private:
     bool is_estop = true, ready = false, busy = false, want_connect = true, want_rearm = false, connected = false;
     std::deque<Action> actions;
     Joints last_q{};
+    Joints qcmd{};  // hand/jog modes: joints streamed to the robot (headset IK)
     Pose last_tcp;
     DHTable model{};
     RobotStatus rstat;

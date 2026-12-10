@@ -180,4 +180,28 @@ inline Joints ik(V3 p, const M3& R, Joints q, const DHTable& dh, const std::arra
     return q;
 }
 
+// One control step of hand/jog motion: the joints that put the flange at (p, R), found from the previous joints so
+// the arm never flips to another configuration. Each joint stays inside its limits less `margin` (a joint already
+// past that may only move back), and no joint moves more than `max_step` (rad) - near a singularity the whole step
+// is scaled down instead. Returns the new joints; `reached` says whether they hit the target (else the closest
+// pose the arm can get to).
+inline Joints ik_track(V3 p, const M3& R, const Joints& q0, const DHTable& dh, const std::array<std::array<double, 2>, 6>& limits,
+                       double margin, double max_step, bool& reached) {
+    std::array<std::array<double, 2>, 6> lim;
+    for (int i = 0; i < 6; i++) {
+        lim[i][0] = std::min(limits[i][0] + margin, q0[i]);
+        lim[i][1] = std::max(limits[i][1] - margin, q0[i]);
+    }
+    Joints q = ik(p, R, q0, dh, lim, 12, 0.03);
+    double worst = 0;
+    for (int i = 0; i < 6; i++) worst = std::max(worst, std::fabs(q[i] - q0[i]));
+    if (worst > max_step) {
+        double k = max_step / worst;
+        for (int i = 0; i < 6; i++) q[i] = q0[i] + (q[i] - q0[i]) * k;
+    }
+    Pose f = fk_frames(q, dh)[6];
+    reached = worst <= max_step && norm(f.p - p) < 1.0 && norm(log_so3(R * f.R.T())) < 0.01;
+    return q;
+}
+
 }  // namespace tk

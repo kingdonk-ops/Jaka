@@ -32,7 +32,7 @@ template <class F> static bool wait_for(F f, double s) {
 // ---------- fake JAKA controller ----------
 struct FakeJaka {
     int cmd_port = 0, status_port = 0;
-    std::atomic<bool> run{true}, push_status{true}, fail_servo{false};
+    std::atomic<bool> run{true}, push_status{true}, fail_servo{false}, answer_poll{true}, push_tcp{true};
     std::mutex m;
     std::vector<std::string> cmds;  // every cmdName received, in order
     std::string last_servo, last_servo_j;
@@ -72,7 +72,9 @@ struct FakeJaka {
                     while (pop_json_object(buf, obj)) {
                         std::string name = json_string(obj, "cmdName");
                         bool bad = (name == "servo_p" || name == "servo_j") && fail_servo;
-                        {
+                        bool poll = name == "get_joint_pos" || name == "get_tcp_pos" || name == "get_robot_state";
+                        if (poll && !answer_poll) continue;
+                        if (!poll) {
                             std::lock_guard<std::mutex> g(m);
                             std::string tag = name;
                             if (name == "servo_move") tag += json_string(obj, "relFlag");
@@ -83,6 +85,17 @@ struct FakeJaka {
                         }
                         std::string extra;
                         if (name == "get_curr_tool_offset") extra = ",\"tool_offset\": " + tool;
+                        char pb[256];
+                        if (name == "get_joint_pos") {
+                            std::snprintf(pb, sizeof pb, ",\"joint_pos\":[%f,%f,%f,%f,%f,%f]", q_deg[0], q_deg[1], q_deg[2], q_deg[3], q_deg[4], q_deg[5]);
+                            extra = pb;
+                        }
+                        if (name == "get_tcp_pos") {
+                            std::snprintf(pb, sizeof pb, ",\"tcp_pos\":[%f,%f,%f,%f,%f,%f]", tcp[0], tcp[1], tcp[2], tcp[3], tcp[4], tcp[5]);
+                            extra = pb;
+                        }
+                        if (name == "get_robot_state") extra = ",\"enable\":true,\"power\":1,\"errcode\":0,\"msg\":\"\"";
+                        if (name == "get_port10000_delay_ms") extra = ",\"port10000_delay_ms\":2000";
                         if (name == "get_version") extra = ",\"robot_name\":\"JAKA Zu 7\",\"version\":\"2.1.4\"";
                         if (name == "get_dh_param")  // integer errorCode, as some controllers send it
                             extra = ",\"dh_param\": [[0.0, 90.0, 0.0, 0.0, 90.0, -90.0], [0.0, 0.0, 360.0, 303.5, 0.0, 0.0],"
@@ -318,6 +331,49 @@ int main() {
         CHECK(wait_for([&] { return !C.state().estop; }, 1));
     }
 
+    // ---- grab target dragged anywhere (out of reach, through the base column, wrist singularity): the arm never
+    //      jumps, never flips configuration and never leaves its joint limits ----
+    {
+        Config c = cfg;
+        c.max_lin_speed_mm_s = 500;
+        c.max_ang_speed_deg_s = 90;
+        c.ws_min = {-2000, -2000, -2000};
+        c.ws_max = {2000, 2000, 2000};
+        Controller C(c, log);
+        CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 1));
+        Pose p0 = fk_frames(c.sim_start, c.model())[6];
+        C.on_cmd(Mode::Grab, false, p0.p, p0.R);
+        sleep_ms(20);
+        std::vector<std::pair<V3, M3>> path = {
+            {{1500, 0, 300}, p0.R},                       // far out of reach
+            {{0, 0, 300}, p0.R},                          // through the base column
+            {{350, -150, 700}, rpy_to_R(M_PI / 2, 0, 0)}, // turn the tool sideways, high up
+            {{300, 300, -400}, p0.R},                     // below the base
+            {{450, 0, 350}, rpy_to_R(M_PI, 0.02, 0)},     // near the wrist singularity
+            {{-500, 0, 300}, rpy_to_R(M_PI, 0, M_PI)},    // behind the robot
+        };
+        Joints prev = C.state().q;
+        double worst_step = 0, worst_lim = 0;
+        int samples = 0;
+        for (auto& [tp, tR] : path)
+            for (int k = 0; k < 120; k++) {
+                C.on_cmd(Mode::Grab, true, tp, tR);
+                sleep_ms(8);
+                auto st = C.state();
+                for (int i = 0; i < 6; i++) {
+                    worst_step = std::max(worst_step, std::fabs(st.q[i] - prev[i]));
+                    double m = c.joint_margin_deg * kDeg - 1e-9;
+                    worst_lim = std::max({worst_lim, c.joint_limits[i][0] + m - st.q[i], st.q[i] - (c.joint_limits[i][1] - m)});
+                }
+                prev = st.q;
+                samples++;
+            }
+        // samples are ~8 ms apart but a slow test machine can skip control ticks: allow a few ticks' worth
+        CHECK(samples > 500 && worst_step < c.ik_joint_speed_deg_s * kDeg * 0.05);
+        CHECK(worst_lim <= 0);
+        CHECK(!C.state().estop);
+    }
+
     // ---- controller, real protocol against fake JAKA ----
     {
         FakeJaka J;
@@ -336,8 +392,8 @@ int main() {
             Controller C(c, log);
             CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
             auto L = J.log();
-            std::vector<std::string> expect = {"get_version", "power_on", "enable_robot", "get_dh_param", "set_network_exception_handle", "get_curr_tool_offset",
-                                               "servo_move0", "clear_error", "enable_robot", "set_servo_move_filter4", "servo_move1"};
+            std::vector<std::string> expect = {"get_version", "get_port10000_delay_ms", "power_on", "enable_robot", "get_dh_param", "set_network_exception_handle", "get_curr_tool_offset",
+                                               "servo_move0", "clear_error", "enable_robot", "set_servo_move_filter2", "servo_move1"};
             CHECK(L.size() >= expect.size() && std::equal(expect.begin(), expect.end(), L.begin()));
             auto s = C.state();
             CHECK(s.info == "JAKA Zu 7 2.1.4");
@@ -347,38 +403,79 @@ int main() {
             CHECK(std::fabs(s.q[1] - 87 * kDeg) < 1e-6);                            // joints from status, deg -> rad
             CHECK(norm(s.tcp - V3{J.tcp[0], J.tcp[1], J.tcp[2]}) < 1e-3 && s.tcpR.m[2][2] < -0.999);  // start pose from status
             CHECK(norm(s.frames[6].p - s.tcp) < 1e-2);                              // model read from the robot agrees
-            CHECK(wait_for([&] { return J.count("servo_p") > 20; }, 1));          // streaming holds position
+            CHECK(wait_for([&] { return J.count("servo_j") > 20; }, 1));          // hand modes stream joints (headset IK)
             double v[6], st = 0;
-            { std::lock_guard<std::mutex> g(J.m); CHECK(json_number_array(J.last_servo, "catPosition", v, 6)); CHECK(json_number(J.last_servo, "stepNum", st)); }
-            CHECK(std::fabs(v[0] - J.tcp[0]) < 1e-3 && std::fabs(std::fabs(v[3]) - 180) < 1e-3 && st == 1);  // mm + degrees, stepNum 1
+            { std::lock_guard<std::mutex> g(J.m); CHECK(json_number_array(J.last_servo_j, "jointPosition", v, 6)); CHECK(json_number(J.last_servo_j, "stepNum", st)); }
+            for (int i = 0; i < 6; i++) CHECK(std::fabs(v[i] - J.q_deg[i]) < 1e-4);  // holding: exactly the measured joints, degrees
+            CHECK(st == 1 && J.count("servo_p") == 0);
             // Joint mode: leaves servo mode, sets the joint filter, re-enters, streams servo_j in degrees
             for (int k = 0; k < 10; k++) { C.on_joint(false, 5, 0); sleep_ms(8); }
             CHECK(wait_for([&] { return C.state().kind == Kind::Joint && !C.state().busy && J.count("servo_j") > 5; }, 3));
-            CHECK(J.count("set_servo_move_filter2") == 1 && J.count("servo_move1") == 2);
+            CHECK(J.count("set_servo_move_filter2") == 2 && J.count("servo_move1") == 2);
             { std::lock_guard<std::mutex> g(J.m); CHECK(json_number_array(J.last_servo_j, "jointPosition", v, 6)); }
             CHECK(std::fabs(v[1] - 87) < 1e-4 && std::fabs(v[5] - 104.8) < 1e-4);  // holds the measured joints, degrees
             for (int k = 0; k < 10; k++) { C.on_cmd(Mode::Mirror, false, {}, M3{}); sleep_ms(8); }
             CHECK(wait_for([&] { return C.state().kind == Kind::Cart && !C.state().busy; }, 3));
             J.fail_servo = true;  // controller rejects a command
             CHECK(wait_for([&] { return C.state().estop; }, 1));
-            CHECK(C.state().msg.find("servo_p rejected: protective stop") != std::string::npos);
+            CHECK(C.state().msg.find("servo_j rejected: protective stop") != std::string::npos);
             CHECK(wait_for([&] { return J.count("servo_move0") >= 1; }, 1));   // left servo mode
             J.fail_servo = false;
             sleep_ms(50);
-            int sent = J.count("servo_p");
+            int sent = J.count("servo_j");
             sleep_ms(100);
-            CHECK(J.count("servo_p") == sent);  // nothing sent while E-STOPped
+            CHECK(J.count("servo_j") == sent);  // nothing sent while E-STOPped
             C.reset();
             CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
-            J.push_status = false;  // robot status stream dies
+            J.push_status = false;  // the port-10000 push stops: polling carries on, nothing happens
+            sleep_ms(300);
+            CHECK(!C.state().estop && C.state().robot.push_age > 0.2);
+            J.answer_poll = false;  // and the robot stops answering position requests too
             CHECK(wait_for([&] { return C.state().estop; }, 2));
-            CHECK(C.state().msg.find("no status") != std::string::npos);
+            CHECK(C.state().msg.find("position updates stopped") != std::string::npos);
             J.push_status = true;
+            J.answer_poll = true;
             C.reset();
             CHECK(wait_for([&] { return !C.state().estop; }, 3));
         }
         sleep_ms(50);
         CHECK(J.log().back() == "stop_program");  // shutting the app down stops the robot
+    }
+
+    // ---- port 10000 silent (like a controller with a slow or disabled push): connects and moves via polling ----
+    {
+        FakeJaka J;
+        J.push_status = false;
+        Joints q;
+        for (int i = 0; i < 6; i++) q[i] = J.q_deg[i] * kDeg;
+        Pose T = fk_frames(q, cfg.model())[6];
+        V3 r = R_to_rpy(T.R);
+        double v[6] = {T.p.x, T.p.y, T.p.z, r.x / kDeg, r.y / kDeg, r.z / kDeg};
+        for (int i = 0; i < 6; i++) J.tcp[i] = v[i];
+        Config c;
+        c.parse("sim = 0\nrobot_ip = 127.0.0.1\ncmd_port = " + std::to_string(J.cmd_port) + "\nstatus_port = " + std::to_string(J.status_port) + "\n");
+        Controller C(c, log);
+        CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
+        auto s = C.state();
+        CHECK(s.robot.powered && s.robot.enabled && s.robot.push_age < 0 && s.robot.push_ms == 2000);
+        CHECK(std::fabs(s.q[1] - 87 * kDeg) < 1e-6 && s.model_note.rfind("MODEL CHECK OK: MIRRORED", 0) == 0);
+        sleep_ms(300);
+        CHECK(!C.state().estop && J.count("servo_j") > 20);
+        J.q_deg[0] = 20;  // the robot moves: the headset sees it
+        CHECK(wait_for([&] { return std::fabs(C.state().q[0] - 20 * kDeg) < 1e-6; }, 1));
+    }
+    {   // nothing listening on 10000 at all
+        FakeJaka J;
+        Joints q;
+        for (int i = 0; i < 6; i++) q[i] = J.q_deg[i] * kDeg;
+        Pose T = fk_frames(q, cfg.model())[6];
+        V3 r = R_to_rpy(T.R);
+        double v[6] = {T.p.x, T.p.y, T.p.z, r.x / kDeg, r.y / kDeg, r.z / kDeg};
+        for (int i = 0; i < 6; i++) J.tcp[i] = v[i];
+        Config c;
+        c.parse("sim = 0\nrobot_ip = 127.0.0.1\ncmd_port = " + std::to_string(J.cmd_port) + "\nstatus_port = 1\n");
+        Controller C(c, log);
+        CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 4));
     }
 
     // ---- connect: robot's TCP matches the reported model (with a tool), user frame active ----

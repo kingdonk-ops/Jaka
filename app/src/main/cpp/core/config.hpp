@@ -28,9 +28,11 @@ max_ang_speed_deg_s = 45
 joint_speed_deg_s = 30        # Joint mode / joint jog speed (robot limit 180)
 jog_lin_speed_mm_s = 50       # window jog speed, linear (capped by max_lin_speed_mm_s)
 jog_rot_speed_deg_s = 15      # window jog speed, rotation
-joint_margin_deg = 2          # Joint mode stops this far inside each joint limit
+joint_margin_deg = 2          # the arm stops this far inside each joint limit (all modes)
+ik_joint_speed_deg_s = 90     # hand/jog modes: fastest any joint may turn; slower near singularities
 timeout_s = 0.15              # app stops sending this long (paused, crashed) -> hold, trigger must be re-pressed
-status_timeout_s = 0.5        # no status from the robot this long -> E-STOP
+status_timeout_s = 0.5        # no position update from the robot this long -> E-STOP
+poll_ms = 40                  # ask the robot for joints/TCP over port 10001 this often
 max_jump_mm = 80              # mirror mode: hand jumps more than this in one frame -> treat as tracking glitch
 mirror_scale = 1.0            # 0.5 = robot moves half as far as your hand
 ws_min = -700 -700 50         # workspace box, robot base frame, mm. Tighten to your cell!
@@ -63,9 +65,10 @@ struct Config {
     int cmd_port = 10001, status_port = 10000;
     bool angles_in_deg = true;
     double rate_hz = 125;
+    int poll_ms = 40;
     double max_lin_speed_mm_s = 150, max_ang_speed_deg_s = 45, timeout_s = 0.15, status_timeout_s = 0.5;
     double max_jump_mm = 80, mirror_scale = 1.0;
-    double joint_speed_deg_s = 30, joint_margin_deg = 2, jog_lin_speed_mm_s = 50, jog_rot_speed_deg_s = 15;
+    double joint_speed_deg_s = 30, joint_margin_deg = 2, ik_joint_speed_deg_s = 90, jog_lin_speed_mm_s = 50, jog_rot_speed_deg_s = 15;
     int tool_id = -1, watchdog_ms = 1000;
     bool servo_filter = true, model_mirror = true;
     DHTable model() const { return model_mirror ? mirror_dh(dh) : dh; }  // model for display and simulation
@@ -110,6 +113,12 @@ private:
         out = t;
         return true;
     }
+    static bool rdi(std::istringstream& v, int& out, int lo, int hi) {
+        int t;
+        if (!(v >> t) || t < lo || t > hi) return false;
+        out = t;
+        return true;
+    }
     static bool rdv(std::istringstream& v, V3& out) { V3 t; if (!(v >> t.x >> t.y >> t.z)) return false; out = t; return true; }
     static bool rd6(std::istringstream& v, std::array<double, 6>& out) {
         std::array<double, 6> t;
@@ -136,6 +145,7 @@ private:
         if (k == "max_lin_speed_mm_s") return rdr(v, max_lin_speed_mm_s, 1e-9, 1000);
         if (k == "max_ang_speed_deg_s") return rdr(v, max_ang_speed_deg_s, 1e-9, 180);
         if (k == "timeout_s") return rdr(v, timeout_s, 0.02, 1);
+        if (k == "poll_ms") return rdi(v, poll_ms, 10, 200);
         if (k == "status_timeout_s") return rdr(v, status_timeout_s, 0.05, 2);
         if (k == "max_jump_mm") return rdr(v, max_jump_mm, 1, 500);
         if (k == "mirror_scale") return rdr(v, mirror_scale, 1e-9, 2);
@@ -158,6 +168,7 @@ private:
         if (k == "watchdog_ms") { double t = 0; if (!rdr(v, t, 0, 10000)) return false; watchdog_ms = static_cast<int>(t); return true; }
         if (k == "joint_speed_deg_s") return rdr(v, joint_speed_deg_s, 1, 180);
         if (k == "joint_margin_deg") return rdr(v, joint_margin_deg, 0, 20);
+        if (k == "ik_joint_speed_deg_s") return rdr(v, ik_joint_speed_deg_s, 5, 180);
         std::array<double, 6> t;
         if (k == "joint_min") { if (!rd6(v, t)) return false; for (int i = 0; i < 6; i++) joint_limits[i][0] = t[i] * kDeg; return true; }
         if (k == "joint_max") { if (!rd6(v, t)) return false; for (int i = 0; i < 6; i++) joint_limits[i][1] = t[i] * kDeg; return true; }

@@ -5,6 +5,8 @@
 #include "anchor.hpp"
 #include "config.hpp"
 #include "gfx.hpp"
+#include <fstream>
+#include <iterator>
 #include "ui.hpp"
 #include "zu7_model.hpp"
 using namespace tk;
@@ -168,7 +170,26 @@ int main() {
         p.press = false; p.x = 50;
         g.begin(p);
         CHECK(!g.hold(40, 10, 60, 30, "+"));
-        CHECK(!u.fill[ui::Btn].empty() && !u.text[ui::White].empty());
+        CHECK(!u.verts.empty() && u.verts.size() % (6 * ui::kVertFloats) == 0);
+    }
+
+    // the window font: Roboto atlas loads, text measures and draws glyph quads
+    {
+        std::ifstream ff("../app/src/main/assets/ui_font.sdf", std::ios::binary);
+        std::vector<uint8_t> fb((std::istreambuf_iterator<char>(ff)), {});
+        ui::Font f;
+        CHECK(f.load(fb.data(), fb.size()) && f.W == 1024 && f.find('A', false) && f.find('A', true) && f.find(0xB0, false));  // incl. degree sign
+        CHECK(!f.load(fb.data(), 20));
+        ui::Ui u;
+        u.font = &f;
+        u.begin({});
+        float w1 = u.text_w("Jog"), w2 = u.text_w("Jog", 30);
+        CHECK(w1 > 15 && w1 < 40 && std::fabs(w2 - 2 * w1) < 1e-3 && u.text_w("Jog", 15, true) > w1);
+        u.label(10, 10, "J1 14.8°");
+        CHECK(u.verts.size() == 7 * 6 * ui::kVertFloats);  // 7 inked glyphs (the space has none)
+        bool glyph = true;
+        for (size_t i = 12; i < u.verts.size(); i += ui::kVertFloats) glyph = glyph && u.verts[i] == 1;
+        CHECK(glyph);
     }
 
     // two-point alignment recovers the base position and heading

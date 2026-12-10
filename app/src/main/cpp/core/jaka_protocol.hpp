@@ -20,6 +20,11 @@ inline std::string disable_robot() { return cmd("disable_robot"); }
 inline std::string set_auto_mode(bool automatic) { return cmd("set_auto_manual_mode", automatic ? "\"mode\":1" : "\"mode\":0"); }
 inline std::string get_curr_tool_offset() { return cmd("get_curr_tool_offset"); }  // reply: tool_offset [x y z rx ry rz]
 inline std::string get_version() { return cmd("get_version"); }
+// Polled over port 10001: the port-10000 push may be slow (factory cycle can be 2000 ms) or switched off.
+inline std::string get_joint_pos() { return cmd("get_joint_pos"); }      // reply: joint_pos [deg]
+inline std::string get_tcp_pos() { return cmd("get_tcp_pos"); }          // reply: tcp_pos [mm, deg]
+inline std::string get_robot_state() { return cmd("get_robot_state"); }  // reply: enable, power, errcode, msg
+inline std::string get_port10000_delay_ms() { return cmd("get_port10000_delay_ms"); }
 inline std::string get_dh_param() { return cmd("get_dh_param"); }
 inline std::string servo_move(bool on) { return cmd("servo_move", on ? "\"relFlag\":1" : "\"relFlag\":0"); }
 inline std::string stop_program() { return cmd("stop_program"); }

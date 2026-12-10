@@ -12,6 +12,7 @@
 #define XR_USE_GRAPHICS_API_OPENGL_ES
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#include <android/asset_manager.h>
 #include <android/log.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
@@ -32,6 +33,7 @@
 #include "gfx.hpp"
 #include "robot.hpp"
 #include "ui.hpp"
+#include "ui_gl.hpp"
 #include "zu7_model.hpp"
 
 using namespace tk;
@@ -168,6 +170,7 @@ struct App {
     int sel_joint = 1;
     StickStep joint_step;
     Joints ghost_q{};
+    bool ghost_valid = false, ghost_reach = true;  // Grab preview: last solution (seed for the next), target reachable
     bool show_ghost = false;
     double y_held_since = -1, next_haptic = 0;
     Controller::State st;
@@ -178,7 +181,8 @@ struct App {
     int tab = TSetup;
     Pose win_pose, drag_off;  // window top-left in the world: x right, y up, z toward you
     ui::Ui ui;
-    std::array<gx::Mesh, ui::kCols> ui_fill, ui_text;
+    ui::Font font;
+    ui::Gl ui_gl;
     bool laser = false, trig_was_down = false;
     V3 laser_from, laser_to;
     std::string ip_edit;
@@ -189,7 +193,7 @@ struct App {
     bool align_req = false;  // A pressed on the Align tab: record the tip now
     V3 align_r[2], align_w[2], tip;
     bool have_tip = false;
-    std::string align_msg = "NOT ALIGNED YET";
+    std::string align_msg = "Not aligned yet";
     Config edit;          // Settings tab working copy
 
     gx::Shader shader;
@@ -446,6 +450,17 @@ void build_arm(App& a, const DHTable& dh) {
 void load_graphics(App& a) {
     std::string err;
     if (!a.shader.init(err)) log_line("shader error: " + err);
+    // window font: Roboto signed-distance-field atlas from the APK (tools/make_ui_font.py)
+    if (AAsset* f = AAssetManager_open(a.android->activity->assetManager, "ui_font.sdf", AASSET_MODE_BUFFER)) {
+        const auto* d = static_cast<const uint8_t*>(AAsset_getBuffer(f));
+        if (!d || !a.font.load(d, static_cast<size_t>(AAsset_getLength(f)))) log_line("ui_font.sdf is damaged");
+        AAsset_close(f);
+    } else {
+        log_line("ui_font.sdf missing from the APK");
+    }
+    a.ui.font = a.font.pix.empty() ? nullptr : &a.font;
+    std::string uerr;
+    if (!a.ui_gl.init(a.ui.font, uerr)) log_line("window shader error: " + uerr);
     a.cube.upload(gx::cube_verts());
     a.cyl.upload(gx::cylinder_verts());
     a.sphere.upload(gx::sphere_verts());
@@ -587,71 +602,85 @@ std::string joints_str(const Joints& q) {
 
 struct JogIntent { bool active = false, joint = false; int j = 0; double frac = 0; V3 v, w; };
 
+// ---- window tabs (layout in mm on a 640 x 500 panel, styled like the JAKA Weld app) ----
+constexpr float kTop = 118, kPad = 16;
+
+void status_footer(App& a, float y) {
+    const auto& st = a.st;
+    ui::Ui& u = a.ui;
+    u.rrect(kPad, y, u.W - 2 * kPad, a.ui.H - y - 12, 10, ui::color(ui::Field));
+    u.para(kPad + 14, y + 8, u.W - 2 * kPad - 28, st.msg, st.estop ? ui::Danger : ui::Grey, ui::Ui::kSmall, 2);
+}
+
 void tab_setup(App& a) {
     ui::Ui& u = a.ui;
     const auto& st = a.st;
-    u.label(16, 96, "ROBOT IP ADDRESS", ui::Grey, 1.6f);
-    u.rect(16, 114, 222, 36, ui::Black, 0.3f);
-    u.label(26, 125, a.ip_edit, valid_ip(a.ip_edit) ? ui::White : ui::Amber);
-    u.rect(26 + ui::Ui::text_w(a.ip_edit) + 4, 140, 12, 3, ui::Amber, 0.5f);  // cursor
-    const char* keys[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "DEL"};
+    // robot address
+    u.card(kPad, kTop, 244, 316, "Robot address");
+    bool ip_ok_txt = valid_ip(a.ip_edit);
+    u.rrect(kPad + 14, kTop + 40, 216, 44, 9, ui::color(ui::Field));
+    u.outline(kPad + 14, kTop + 40, 216, 44, 9, 1.5f, ui::color(ip_ok_txt ? ui::Border : ui::Amber));
+    float tx = u.text(kPad + 28, kTop + 70, a.ip_edit, ui::color(ip_ok_txt ? ui::White : ui::Amber), 20, false);
+    u.rrect(tx + 2, kTop + 52, 2.5f, 22, 1, ui::color(ui::Amber));  // cursor
+    const char* keys[12] = {"1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "Del"};
     for (int k = 0; k < 12; k++) {
-        float x = 16 + (k % 3) * 76, y = 160 + (k / 3) * 46;
-        if (u.button(x, y, 70, 40, keys[k])) {
+        float x = kPad + 14 + (k % 3) * 74, y = kTop + 96 + (k / 3) * 52;
+        if (u.button(x, y, 68, 46, keys[k], ui::Btn, true, ui::White, 19)) {
             if (k == 11) { if (!a.ip_edit.empty()) a.ip_edit.pop_back(); }
             else if (a.ip_edit.size() < 15) a.ip_edit += keys[k];
         }
     }
-    float x = 262;
-    u.label(x, 96, "CONNECTION", ui::Grey, 1.6f);
-    if (u.button(x, 114, 158, 36, "SIMULATION", a.sim_edit ? ui::Amber : ui::Btn, true, a.sim_edit ? ui::Black : ui::White)) a.sim_edit = true;
-    if (u.button(x + 166, 114, 158, 36, "REAL ROBOT", !a.sim_edit ? ui::Amber : ui::Btn, true, !a.sim_edit ? ui::Black : ui::White)) a.sim_edit = false;
+    // connection, power, mode
+    float x = kPad + 256, w = u.W - x - kPad;
+    u.card(x, kTop, w, 316, "Connection");
+    int sel = u.segmented(x + 14, kTop + 38, w - 28, 40, {"Simulation", "Real robot"}, a.sim_edit ? 0 : 1);
+    a.sim_edit = sel == 0;
     bool ip_ok = a.sim_edit || valid_ip(a.ip_edit);
-    if (u.button(x, 160, 158, 40, st.connected && !st.sim ? "RECONNECT" : "CONNECT", ui::Ok, ip_ok && !st.busy)) {
+    float bw = (w - 38) / 2;
+    if (u.button(x + 14, kTop + 88, bw, 44, st.connected && !st.sim ? "Reconnect" : "Connect", ui::Ok, ip_ok && !st.busy)) {
         std::string t = config_text();
         t = set_config_value(t, "sim", a.sim_edit ? "1" : "0");
         if (valid_ip(a.ip_edit)) t = set_config_value(t, "robot_ip", a.ip_edit);
         apply_config(a, t);
         log_line(std::string("connect: ") + (a.sim_edit ? "simulation" : a.ip_edit));
     }
-    if (u.button(x + 166, 160, 158, 40, "DISCONNECT", ui::Btn, st.connected && !st.sim)) a.ctl->action(Action::Disconnect);
-    u.label(x, 214, "POWER AND ENABLE", ui::Grey, 1.6f);
+    if (u.button(x + 24 + bw, kTop + 88, bw, 44, "Disconnect", ui::Btn, st.connected && !st.sim)) a.ctl->action(Action::Disconnect);
+    u.label(x + 16, kTop + 146, "Power and enable", ui::Amber, ui::Ui::kSmall, true);
     bool c = st.connected && !st.busy;
-    if (u.button(x, 232, 104, 40, "POWER ON", ui::Btn, c)) a.ctl->action(Action::PowerOn);
-    if (u.button(x + 110, 232, 104, 40, "ENABLE", ui::Ok, c)) a.ctl->action(Action::Enable);
-    if (u.button(x + 220, 232, 104, 40, "CLEAR ERR", ui::Btn, c)) a.ctl->action(Action::ClearError);
-    if (u.button(x, 278, 104, 40, "POWER OFF", ui::Danger, c)) a.ctl->action(Action::PowerOff);
-    if (u.button(x + 110, 278, 104, 40, "DISABLE", ui::Btn, c)) a.ctl->action(Action::Disable);
-    if (u.button(x, 324, 158, 40, "MANUAL MODE", st.robot.task_mode == 1 ? ui::Amber : ui::Btn, c, st.robot.task_mode == 1 ? ui::Black : ui::White))
-        a.ctl->action(Action::Manual);
-    if (u.button(x + 166, 324, 158, 40, "AUTO MODE", st.robot.task_mode == 2 ? ui::Amber : ui::Btn, c, st.robot.task_mode == 2 ? ui::Black : ui::White))
-        a.ctl->action(Action::Auto);
-    float y = u.para(16, 384, 568, st.msg, st.estop ? ui::Danger : ui::White, 1.6f, 3);
-    if (!st.info.empty()) u.label(16, y, st.info, ui::Grey, 1.6f);
+    float b3 = (w - 48) / 3;
+    if (u.button(x + 14, kTop + 170, b3, 42, "Power on", ui::Btn, c)) a.ctl->action(Action::PowerOn);
+    if (u.button(x + 24 + b3, kTop + 170, b3, 42, "Enable", ui::Ok, c)) a.ctl->action(Action::Enable);
+    if (u.button(x + 34 + 2 * b3, kTop + 170, b3, 42, "Clear error", ui::Btn, c)) a.ctl->action(Action::ClearError);
+    if (u.button(x + 14, kTop + 220, b3, 42, "Power off", ui::Danger, c)) a.ctl->action(Action::PowerOff);
+    if (u.button(x + 24 + b3, kTop + 220, b3, 42, "Disable", ui::Btn, c)) a.ctl->action(Action::Disable);
+    int mode = st.robot.task_mode == 1 ? 0 : st.robot.task_mode == 2 ? 1 : -1;
+    int nm = u.segmented(x + 14, kTop + 268, w - 28, 38, {"Manual", "Automatic"}, mode, c);
+    if (nm != mode && c) a.ctl->action(nm == 0 ? Action::Manual : Action::Auto);
+    status_footer(a, kTop + 328);
 }
 
 JogIntent tab_jog(App& a) {
     ui::Ui& u = a.ui;
     const auto& st = a.st;
     JogIntent in;
-    const char* frames[3] = {"JOINTS", "BASE X Y Z", "BASE ROTATE"};
-    for (int i = 0; i < 3; i++)
-        if (u.button(16 + i * 192, 92, 184, 36, frames[i], a.jog_frame == i ? ui::Amber : ui::Btn, true, a.jog_frame == i ? ui::Black : ui::White))
-            a.jog_frame = i;
+    a.jog_frame = u.segmented(kPad, kTop, u.W - 2 * kPad, 40, {"Joints", "Base X Y Z", "Base rotate"}, a.jog_frame);
     bool can = st.ready && !st.estop && !st.busy;
     int rows = a.jog_frame == 0 ? 6 : 3;
     const char* axes[3] = {"X", "Y", "Z"};
-    const char* rots[3] = {"RX", "RY", "RZ"};
+    const char* rots[3] = {"Rx", "Ry", "Rz"};
     V3 rpy = R_to_rpy(st.actual_tcp.R);
+    float rh = a.jog_frame == 0 ? 40 : 62, y0 = kTop + 50;
     for (int i = 0; i < rows; i++) {
-        float y = 138 + i * 40;
+        float y = y0 + i * (rh + 6);
         std::string name, val;
-        if (a.jog_frame == 0) { name = "J" + std::to_string(i + 1); val = f1(st.q[i] / kDeg) + " DEG"; }
-        else if (a.jog_frame == 1) { name = axes[i]; val = f1(st.actual_tcp.p[i]) + " MM"; }
-        else { name = rots[i]; val = f1(rpy[i] / kDeg) + " DEG"; }
-        bool minus = u.hold(16, y, 120, 34, name + " -", can), plus = u.hold(464, y, 120, 34, name + " +", can);
-        u.rect(144, y, 312, 34, ui::Panel, 0.2f);
-        u.label_c(144, y, 312, 34, name + "   " + val, ui::White);
+        if (a.jog_frame == 0) { name = "J" + std::to_string(i + 1); val = f1(st.q[i] / kDeg) + "°"; }
+        else if (a.jog_frame == 1) { name = axes[i]; val = f1(st.actual_tcp.p[i]) + " mm"; }
+        else { name = rots[i]; val = f1(rpy[i] / kDeg) + "°"; }
+        bool minus = u.hold(kPad, y, 120, rh, "−", can), plus = u.hold(u.W - kPad - 120, y, 120, rh, "+", can);
+        float vx = kPad + 130, vw = u.W - 2 * kPad - 260;
+        u.rrect(vx, y, vw, rh, 10, ui::color(ui::Panel));
+        u.label(vx + 18, y + rh / 2 - u.ascent(ui::Ui::kBody) * 0.62f, name, ui::Grey, ui::Ui::kBody, true);
+        u.label_r(vx + vw - 18, y + rh / 2 - u.ascent(18) * 0.62f, val, ui::White, 18, true);
         if (minus || plus) {
             double sgn = plus ? 1 : -1, f = a.jog_pct / 100.0;
             in.active = true;
@@ -664,15 +693,18 @@ JogIntent tab_jog(App& a) {
             }
         }
     }
-    float y = 384;
-    if (u.button(16, y, 120, 34, "SPEED -")) a.jog_pct = std::max(10, a.jog_pct - 10);
-    std::string sp = std::to_string(a.jog_pct) + "%  = " +
-                     (a.jog_frame == 0 ? f1(a.cfg.joint_speed_deg_s * a.jog_pct / 100.0) + " DEG/S"
-                      : a.jog_frame == 1 ? f1(a.cfg.jog_lin_speed_mm_s * a.jog_pct / 100.0) + " MM/S"
-                                         : f1(a.cfg.jog_rot_speed_deg_s * a.jog_pct / 100.0) + " DEG/S");
-    u.label_c(144, y, 312, 34, sp, ui::White);
-    if (u.button(464, y, 120, 34, "SPEED +")) a.jog_pct = std::min(100, a.jog_pct + 10);
-    u.label(16, 426, can ? "HOLD A BUTTON TO MOVE, RELEASE TO STOP" : "CONNECT AND ENABLE FIRST (SETUP TAB)", can ? ui::Grey : ui::Amber, 1.6f);
+    float y = y0 + 6 * 46 + 2;
+    u.rrect(kPad, y, u.W - 2 * kPad, 44, 10, ui::color(ui::Field));
+    u.label(kPad + 16, y + 22 - u.ascent(ui::Ui::kSmall) * 0.62f, "Speed", ui::Grey, ui::Ui::kSmall, true);
+    if (u.button(kPad + 76, y + 5, 50, 34, "−")) a.jog_pct = std::max(10, a.jog_pct - 10);
+    std::string sp = std::to_string(a.jog_pct) + "%   " +
+                     (a.jog_frame == 0 ? f1(a.cfg.joint_speed_deg_s * a.jog_pct / 100.0) + " °/s"
+                      : a.jog_frame == 1 ? f1(a.cfg.jog_lin_speed_mm_s * a.jog_pct / 100.0) + " mm/s"
+                                         : f1(a.cfg.jog_rot_speed_deg_s * a.jog_pct / 100.0) + " °/s");
+    u.label_c(kPad + 128, y, 150, 44, sp, ui::White, ui::Ui::kBody, true);
+    if (u.button(kPad + 280, y + 5, 50, 34, "+")) a.jog_pct = std::min(100, a.jog_pct + 10);
+    u.label_r(u.W - kPad - 16, y + 22 - u.ascent(ui::Ui::kSmall) * 0.62f, can ? "Hold to move, release to stop" : "Connect and enable first",
+              can ? ui::Grey : ui::Amber, ui::Ui::kSmall);
     return in;
 }
 
@@ -680,82 +712,106 @@ void tab_monitor(App& a) {
     ui::Ui& u = a.ui;
     const auto& st = a.st;
     const auto& r = st.robot;
-    float y = 94;
-    auto L = [&](const char* s, bool on, bool bad = false) { u.light(16, y, s, on, bad); y += 22; };
-    L("CONNECTED", st.connected);
-    L("POWERED", r.powered);
-    L("ENABLED", r.enabled);
-    L("SERVO STREAMING", st.ready && !st.estop);
-    L("MOVING (TRIGGER/JOG)", st.engaged);
-    L("IN POSITION", r.inpos);
-    L("E-STOP PRESSED", r.estop, true);
-    L("PROTECTIVE STOP", r.protective, true);
-    L("DRAG MODE", r.drag, true);
-    L("AT SOFT LIMIT", r.soft_limit, true);
-    float x = 270;
-    y = 94;
-    auto T = [&](const std::string& s, ui::Col c = ui::White) { u.label(x, y, s, c, 1.6f); y += 18; };
-    T(std::string("MODE ") + (r.task_mode == 1 ? "MANUAL" : r.task_mode == 2 ? "AUTOMATIC" : r.task_mode == 4 ? "DRAG" : "-") +
-      "   TOOL " + std::to_string(r.tool_id) + "  USER " + std::to_string(r.user_id));
-    T("ERROR " + (r.errcode.empty() ? std::string("-") : r.errcode) + " " + r.errmsg, r.errcode.empty() || r.errcode == "0x0" ? ui::White : ui::Danger);
-    T("SERVO SENT " + std::to_string(st.sent) + "  OK " + std::to_string(st.acked) + "  REJ " + std::to_string(st.rejected),
-      st.rejected ? ui::Amber : ui::White);
+    u.card(kPad, kTop, 236, 296, "Status");
+    float y = kTop + 40;
+    auto L = [&](const char* s, bool on, bool bad = false) { u.light(kPad + 16, y, s, on, bad); y += 24.5f; };
+    L("Connected", st.connected);
+    L("Powered", r.powered);
+    L("Enabled", r.enabled);
+    L("Servo streaming", st.ready && !st.estop);
+    L("Moving", st.engaged);
+    L("In position", r.inpos);
+    L("E-stop pressed", r.estop, true);
+    L("Protective stop", r.protective, true);
+    L("Drag mode", r.drag, true);
+    L("At soft limit", r.soft_limit, true);
+    float x = kPad + 248, w = u.W - x - kPad;
+    u.card(x, kTop, w, 296, "Robot");
+    y = kTop + 40;
+    auto row = [&](const std::string& k, const std::string& v, ui::Col c = ui::White) {
+        u.label(x + 16, y, k, ui::Grey, ui::Ui::kSmall);
+        u.label(x + 128, y, v, c, ui::Ui::kSmall, true);
+        y += 22;
+    };
+    row("Mode", r.task_mode == 1 ? "Manual" : r.task_mode == 2 ? "Automatic" : r.task_mode == 4 ? "Drag" : "—");
+    row("Tool / user", std::to_string(r.tool_id) + " / " + std::to_string(r.user_id), r.user_id > 0 ? ui::Amber : ui::White);
+    bool err = !(r.errcode.empty() || r.errcode == "0x0");
+    row("Error", (r.errcode.empty() ? std::string("—") : r.errcode) + (r.errmsg.empty() ? "" : "  " + r.errmsg), err ? ui::Danger : ui::White);
+    row("Servo", std::to_string(st.sent) + " sent   " + std::to_string(st.acked) + " ok   " + std::to_string(st.rejected) + " rejected",
+        st.rejected ? ui::Amber : ui::White);
     bool cart = st.ready && !st.estop && st.kind == Kind::Cart;
-    double lag = cart ? tk::norm(st.tcp - st.actual_tcp.p) : 0;
-    T("FOLLOW ERROR " + (cart ? f1(lag) + " MM" : std::string("-")), lag > 20 ? ui::Amber : ui::White);
-    if (st.outside_ws) T("ROBOT OUTSIDE WORKSPACE BOX: CAN ONLY MOVE BACK IN", ui::Amber);
-    if (!st.event.empty()) T(st.event, ui::Amber);
-    y = u.para(x, y, 314, st.model_note.empty() ? "MODEL CHECK: ON CONNECT" : st.model_note,
-               st.model_note.rfind("MODEL CHECK OK", 0) == 0 ? ui::Ok : ui::Amber, 1.6f, 3);
-    y = 330;
-    std::string j1, j2;
-    for (int i = 0; i < 6; i++) (i < 3 ? j1 : j2) += "J" + std::to_string(i + 1) + " " + f1(st.q[i] / kDeg) + "   ";
-    u.label(16, y, "JOINTS  " + j1, ui::White, 1.6f);
-    u.label(16, y + 18, "        " + j2, ui::White, 1.6f);
-    u.label(16, y + 40, "TCP     " + pose_str(st.actual_tcp.p, st.actual_tcp.R), ui::White, 1.6f);
-    u.para(16, y + 64, 568, st.msg, st.estop ? ui::Danger : ui::Grey, 1.6f, 3);
+    double lag = cart ? tk::norm(st.frames[6].p - fk_frames(st.target_q, st.model)[6].p) : 0;
+    row("Follow error", cart ? f1(lag) + " mm" : "—", lag > 20 ? ui::Amber : ui::White);
+    row("Status push", r.push_age < 0 ? std::string("none (polling)") : r.push_age < 1 ? "live" : f1(r.push_age) + " s old",
+        r.push_age < 0 ? ui::Grey : ui::White);
+    if (st.outside_ws) row("Workspace", "outside the box: can only move back in", ui::Amber);
+    y += 4;
+    if (!st.event.empty()) y = u.para(x + 16, y, w - 32, st.event, ui::Amber, ui::Ui::kSmall, 2);
+    u.para(x + 16, y, w - 32, st.model_note.empty() ? "Model check runs on connect" : st.model_note,
+           st.model_note.rfind("MODEL CHECK OK", 0) == 0 ? ui::Ok : ui::Amber, ui::Ui::kSmall, 3);
+    // joints and pose
+    y = kTop + 308;
+    u.rrect(kPad, y, u.W - 2 * kPad, 62, 10, ui::color(ui::Field));
+    for (int i = 0; i < 6; i++) {
+        float cx = kPad + 14 + i * 100;
+        u.label(cx, y + 8, "J" + std::to_string(i + 1), ui::Grey, ui::Ui::kSmall);
+        u.label(cx + 26, y + 8, f1(st.q[i] / kDeg) + "°", ui::White, ui::Ui::kSmall, true);
+    }
+    u.label(kPad + 14, y + 34, "TCP", ui::Grey, ui::Ui::kSmall);
+    u.label(kPad + 52, y + 34, pose_str(st.actual_tcp.p, st.actual_tcp.R), ui::White, ui::Ui::kSmall, true);
 }
 
 void tab_align(App& a) {
     ui::Ui& u = a.ui;
     const auto& st = a.st;
-    float y = u.para(16, 94, 568,
-                     "LINE THE VIRTUAL ARM UP WITH THE REAL ONE. 1: TOUCH THE YELLOW TIP OF THE RIGHT CONTROLLER TO THE CENTRE OF "
-                     "THE ROBOT'S TOOL FLANGE AND PRESS A. 2: JOG THE ROBOT AT LEAST 15 CM SIDEWAYS (JOG TAB), COME BACK TO THIS "
-                     "TAB, TOUCH THE FLANGE AGAIN, PRESS A.", ui::White, 1.6f, 6);
     V3 flange = st.frames[6].p;
     bool ok = st.connected && a.have_tip;
     bool req = a.align_req;
     a.align_req = false;
+    u.card(kPad, kTop, u.W - 2 * kPad, 208, "Line the virtual arm up with the real one");
+    const char* steps[3] = {"Touch the yellow dot on the right controller to the centre of the robot's tool flange, and press A.",
+                            "Jog the robot at least 15 cm sideways (Jog tab), then come back here.",
+                            "Touch the flange again and press A. The base position and heading are saved."};
+    float y = kTop + 40;
+    for (int i = 0; i < 3; i++) {
+        bool done = a.align_n > i || (i == 1 && a.align_n >= 1), cur = (i == 0 && a.align_n == 0) || (i == 2 && a.align_n == 1);
+        u.rrect(kPad + 16, y, 28, 28, 14, ui::color(done ? ui::Ok : cur ? ui::Amber : ui::Btn));
+        u.label_c(kPad + 16, y, 28, 28, done ? "OK" : std::to_string(i + 1), done || cur ? ui::Black : ui::White, ui::Ui::kSmall, true);
+        float ny = u.para(kPad + 56, y + 3, u.W - 2 * kPad - 76, steps[i], cur ? ui::White : ui::Grey, ui::Ui::kSmall + 1, 2);
+        y = std::max(y + 36, ny + 8);
+    }
     for (int i = 0; i < 2; i++) {
-        u.button(16 + i * 196, y + 10, 188, 40, a.align_n > i ? (i == 0 ? "POINT 1 DONE" : "POINT 2 DONE") : (i == 0 ? "A = POINT 1" : "A = POINT 2"),
-                 a.align_n == i && ok ? ui::Ok : ui::Btn, false);
-        if (req && a.align_n == i && !ok) a.align_msg = st.connected ? "RIGHT CONTROLLER NOT TRACKED" : "CONNECT TO THE ROBOT FIRST";
+        if (req && a.align_n == i && !ok) a.align_msg = st.connected ? "Right controller is not tracked" : "Connect to the robot first";
         if (req && ok && a.align_n == i) {
             req = false;
             a.align_r[i] = flange;
             a.align_w[i] = a.tip;
             a.align_n = i + 1;
-            if (i == 0) a.align_msg = "POINT 1 RECORDED - NOW MOVE THE ROBOT AND RECORD 2";
+            if (i == 0) a.align_msg = "Point 1 recorded. Now move the robot and record point 2.";
             else {
                 Anchor t = a.anchor;
                 double e = t.fit(a.align_r[0], a.align_w[0], a.align_r[1], a.align_w[1]);
-                if (e < 0) { a.align_msg = "POINTS TOO CLOSE - MOVE THE ROBOT 15 CM OR MORE SIDEWAYS"; a.align_n = 1; }
+                if (e < 0) { a.align_msg = "Points too close: move the robot 15 cm or more sideways"; a.align_n = 1; }
                 else {
                     a.anchor = t;
                     save_anchor(a.anchor);
                     snap_target(a);
-                    a.align_msg = "ALIGNED. MATCH ERROR " + f1(e) + " MM" + (e > 15 ? " - HIGH: TOUCH MORE CAREFULLY AND REPEAT" : "");
+                    a.align_msg = "Aligned. Match error " + f1(e) + " mm" + (e > 15 ? " — high: touch more carefully and repeat" : "");
                     a.align_n = 0;
                 }
             }
         }
     }
-    if (u.button(408, y + 10, 176, 40, "START AGAIN")) { a.align_n = 0; a.align_msg = "NOT ALIGNED YET"; }
-    u.para(16, y + 66, 568, "QUICK ALTERNATIVE: CLOSE THIS WINDOW, HOLD THE RIGHT CONTROLLER AT THE ROBOT BASE POINTING ALONG THE ARM "
-                            "AT JOINT 1 = 0, AND PRESS A.", ui::Grey, 1.5f, 3);
-    u.label(16, y + 124, a.align_msg, a.align_msg.rfind("ALIGNED", 0) == 0 ? ui::Ok : ui::Amber, 1.6f);
-    u.label(16, y + 150, "FLANGE (ROBOT) " + f1(flange.x) + " " + f1(flange.y) + " " + f1(flange.z) + " MM", ui::Grey, 1.6f);
+    float cx = kPad + 16;
+    cx += u.chip(cx, y + 4, a.align_n >= 1 ? "Point 1 done" : "Point 1", a.align_n >= 1 ? ui::Ok : ui::Btn) + 8;
+    u.chip(cx, y + 4, "Point 2", ui::Btn);
+    if (u.button(u.W - kPad - 166, y, 150, 38, "Start again")) { a.align_n = 0; a.align_msg = "Not aligned yet"; }
+    y = kTop + 224;
+    u.label(kPad + 4, y, a.align_msg, a.align_msg.rfind("Aligned", 0) == 0 ? ui::Ok : ui::Amber, ui::Ui::kBody, true);
+    u.label(kPad + 4, y + 26, "Flange (robot base frame)  " + f1(flange.x) + "  " + f1(flange.y) + "  " + f1(flange.z) + " mm", ui::Grey, ui::Ui::kSmall);
+    u.para(kPad + 4, y + 52, u.W - 2 * kPad - 8,
+           "Quick alternative: close this window, hold the right controller at the robot base pointing along the arm "
+           "(joint 1 at 0°) and press A.", ui::Grey, ui::Ui::kSmall, 2);
 }
 
 void tab_settings(App& a) {
@@ -763,28 +819,32 @@ void tab_settings(App& a) {
     Config& e = a.edit;
     struct Row { const char* name; double* v; double lo, hi, step; int dec; };
     double tool = e.tool_id;
-    Row rows[5] = {{"MAX SPEED MM/S", &e.max_lin_speed_mm_s, 25, 500, 25, 0}, {"MAX ROTATION DEG/S", &e.max_ang_speed_deg_s, 10, 90, 5, 0},
-                   {"JOINT SPEED DEG/S", &e.joint_speed_deg_s, 5, 90, 5, 0}, {"MIRROR SCALE", &e.mirror_scale, 0.25, 1.5, 0.25, 2},
-                   {"TOOL ID (-1 = KEEP)", &tool, -1, 15, 1, 0}};
+    Row rows[5] = {{"Max speed (mm/s)", &e.max_lin_speed_mm_s, 25, 500, 25, 0}, {"Max rotation (°/s)", &e.max_ang_speed_deg_s, 10, 90, 5, 0},
+                   {"Joint speed (°/s)", &e.joint_speed_deg_s, 5, 90, 5, 0}, {"Mirror scale", &e.mirror_scale, 0.25, 1.5, 0.25, 2},
+                   {"Tool ID (−1 = keep)", &tool, -1, 15, 1, 0}};
+    float w1 = 320;
+    u.card(kPad, kTop, w1, 290, "Motion");
     for (int i = 0; i < 5; i++) {
-        float y = 94 + i * 40;
-        u.label(16, y + 10, rows[i].name, ui::White, 1.8f);
-        if (u.button(330, y, 60, 34, "-")) *rows[i].v = std::max(rows[i].lo, *rows[i].v - rows[i].step);
+        float y = kTop + 40 + i * 48;
+        u.label(kPad + 16, y + 21 - u.ascent(ui::Ui::kBody) * 0.62f, rows[i].name, ui::White);
+        float bx = kPad + w1 - 164;
+        if (u.button(bx, y, 42, 38, "−")) *rows[i].v = std::max(rows[i].lo, *rows[i].v - rows[i].step);
         char b[32];
         std::snprintf(b, sizeof b, rows[i].dec ? "%.2f" : "%.0f", *rows[i].v);
-        u.label_c(396, y, 116, 34, b, ui::Amber);
-        if (u.button(518, y, 60, 34, "+")) *rows[i].v = std::min(rows[i].hi, *rows[i].v + rows[i].step);
+        u.label_c(bx + 42, y, 64, 38, b, ui::Amber, ui::Ui::kBody, true);
+        if (u.button(bx + 106, y, 42, 38, "+")) *rows[i].v = std::min(rows[i].hi, *rows[i].v + rows[i].step);
     }
     e.tool_id = static_cast<int>(tool);
-    auto toggle = [&](float x, float y, const char* name, bool& v) {
-        if (u.button(x, y, 280, 36, std::string(name) + (v ? ": ON" : ": OFF"), v ? ui::Ok : ui::Btn)) v = !v;
-    };
-    toggle(16, 300, "SERVO SMOOTHING", e.servo_filter);
-    toggle(304, 300, "PASSTHROUGH", e.passthrough);
-    toggle(16, 342, "STICK ARM OVERLAY", e.show_skeleton);
-    if (u.button(304, 342, 280, 36, e.model_mirror ? "ARM MODEL: REAL-ROBOT SIDE" : "ARM MODEL: AS REPORTED", ui::Btn))
-        e.model_mirror = !e.model_mirror;
-    if (u.button(16, 392, 280, 40, "SAVE + RECONNECT", ui::Ok)) {
+    float x = kPad + w1 + 12, w = u.W - x - kPad;
+    u.card(x, kTop, w, 290, "Display and control");
+    e.servo_filter = u.toggle(x + 16, kTop + 40, w - 32, "Servo smoothing", e.servo_filter);
+    e.passthrough = u.toggle(x + 16, kTop + 84, w - 32, "Passthrough", e.passthrough);
+    e.show_skeleton = u.toggle(x + 16, kTop + 128, w - 32, "Stick arm overlay", e.show_skeleton);
+    u.label(x + 16, kTop + 180, "Arm model", ui::Grey, ui::Ui::kSmall);
+    e.model_mirror = u.segmented(x + 14, kTop + 200, w - 28, 38, {"Real robot side", "As reported"}, e.model_mirror ? 0 : 1) == 0;
+    u.para(x + 16, kTop + 248, w - 32, "Passthrough applies after an app restart.", ui::Grey, ui::Ui::kSmall, 2);
+    float y = kTop + 302;
+    if (u.button(kPad, y, 250, 46, "Save and reconnect", ui::Ok)) {
         std::string t = config_text();
         t = set_config_value(t, "max_lin_speed_mm_s", f1(e.max_lin_speed_mm_s));
         t = set_config_value(t, "max_ang_speed_deg_s", f1(e.max_ang_speed_deg_s));
@@ -801,23 +861,26 @@ void tab_settings(App& a) {
         a.edit = a.cfg;
         log_line("settings saved");
     }
-    if (u.button(304, 392, 280, 40, "UNDO CHANGES")) a.edit = a.cfg;
-    u.label(16, 438, "PASSTHROUGH APPLIES AFTER AN APP RESTART. OTHER SETTINGS: CONFIG.TXT", ui::Grey, 1.4f);
+    if (u.button(kPad + 262, y, 160, 46, "Undo changes")) a.edit = a.cfg;
+    u.para(kPad + 436, y + 4, u.W - 2 * kPad - 436, "Everything else: config.txt", ui::Grey, ui::Ui::kSmall, 2);
 }
 
 // Builds the window for this frame; returns what the jog buttons want.
 JogIntent window_ui(App& a, const ui::Pointer& p, bool& close) {
     ui::Ui& u = a.ui;
+    const auto& st = a.st;
     u.begin(p);
-    u.rect(0, 0, u.W, u.H, ui::Bg, 0);
-    u.rect(0, 0, u.W, 40, ui::Panel, 0.1f);
-    std::string title = std::string("JAKA ZU 7  ") + (a.st.sim ? "SIMULATION" : a.cfg.robot_ip) + "  " +
-                        (a.st.estop ? "E-STOP" : a.st.busy ? "BUSY" : a.st.engaged ? "MOVING" : a.st.ready ? "READY" : "OFFLINE");
-    u.label(12, 12, title, a.st.estop ? ui::Danger : a.st.ready ? ui::Ok : ui::Amber, 2.0f);
-    close = u.button(u.W - 44, 4, 40, 32, "X", ui::Danger);
-    const char* tabs[App::kTabs] = {"SETUP", "JOG", "MONITOR", "ALIGN", "SETTINGS"};
-    for (int i = 0; i < App::kTabs; i++)
-        if (u.button(8 + i * 117, 46, 112, 36, tabs[i], a.tab == i ? ui::Amber : ui::Btn, true, a.tab == i ? ui::Black : ui::White)) a.tab = i;
+    u.rrect(0, 0, u.W, u.H, 18, ui::color(ui::Bg));
+    u.outline(0, 0, u.W, u.H, 18, 1.5f, ui::color(ui::Border));
+    // title bar: name, address, status chip, close
+    u.label(22, 14, "JAKA Zu 7", ui::White, ui::Ui::kTitle + 3, true);
+    u.label(22 + u.text_w("JAKA Zu 7", ui::Ui::kTitle + 3, true) + 14, 20, st.sim ? "Simulation" : a.cfg.robot_ip, ui::Grey, ui::Ui::kBody);
+    const char* s = st.estop ? "E-STOP" : st.busy ? "BUSY" : st.engaged ? "MOVING" : st.ready ? "READY" : st.connected ? "CONNECTED" : "OFFLINE";
+    ui::Col sc = st.estop ? ui::Danger : st.busy ? ui::Amber : st.engaged ? ui::Blue : st.ready ? ui::Ok : ui::Btn;
+    float cw = u.text_w(s, ui::Ui::kSmall, true) + 26;
+    u.chip(u.W - 70 - cw, 16, s, sc, sc == ui::Amber ? ui::Black : ui::White, 30);
+    close = u.button(u.W - 58, 12, 40, 38, "×", ui::Btn, true, ui::White, 22);
+    a.tab = u.segmented(kPad, 62, u.W - 2 * kPad, 44, {"Setup", "Jog", "Monitor", "Align", "Settings"}, a.tab);
     JogIntent in;
     switch (a.tab) {
         case App::TSetup: tab_setup(a); break;
@@ -908,6 +971,7 @@ void update(App& a, XrTime t) {
 
     a.show_ghost = false;
     a.near_head = false;
+    if (a.win || a.mode != UiMode::Grab) { a.ghost_valid = false; a.ghost_reach = true; }
     if (a.win) {
         // ---- window open: the right controller points and clicks; the robot moves only from JOG buttons ----
         if (a.tab == App::TAlign && a.btn_a.pressed) a.align_req = true;  // the hand stays on the flange; no pointing needed
@@ -916,7 +980,7 @@ void update(App& a, XrTime t) {
         JogIntent in = window_ui(a, p, close);
         if (close) a.win = false;
         // grip on the title bar drags the window
-        bool on_title = p.valid && p.y >= 0 && p.y <= 40 && p.x >= 0 && p.x <= a.ui.W - 48;
+        bool on_title = p.valid && p.y >= 0 && p.y <= 56 && p.x >= 0 && p.x <= a.ui.W - 160;
         if (sq > 0.7f && have_aim && (a.win_drag || on_title)) {
             if (!a.win_drag) { a.win_drag = true; a.drag_off = inverse(aim) * a.win_pose; }
             a.win_pose = aim * a.drag_off;
@@ -972,8 +1036,16 @@ void update(App& a, XrTime t) {
             // ghost: where the whole arm will end up (same workspace clamp as the controller)
             V3 clamped = a.preview->clamp_workspace(tp);
             if (tk::norm(clamped - a.st.tcp) > 3 || tk::norm(log_so3(tR * a.st.tcpR.T())) > 0.03) {
-                a.ghost_q = ik(clamped, tR, a.st.q, a.st.model, a.cfg.joint_limits, 40);
-                a.show_ghost = true;
+                // same rule as the robot: walk there from the previous solution, inside the limits, no flips
+                Joints seed = a.ghost_valid ? a.ghost_q : a.st.q;
+                bool reached = false;
+                for (int it = 0; it < 6 && !reached; it++)
+                    seed = ik_track(clamped, tR, seed, a.st.model, a.cfg.joint_limits, a.cfg.joint_margin_deg * kDeg, 0.35, reached);
+                a.ghost_q = seed;
+                a.ghost_reach = reached;
+                a.show_ghost = a.ghost_valid = true;
+            } else {
+                a.ghost_valid = false;
             }
         } else {  // Joint
             a.sel_joint = std::clamp(a.sel_joint + a.joint_step.update(rs.x, now_s()), 0, 5);
@@ -1001,7 +1073,7 @@ void update(App& a, XrTime t) {
         std::snprintf(b, sizeof b, "J%d  %.1f DEG", a.sel_joint + 1, a.st.q[a.sel_joint] / kDeg);
         lines.push_back(b);
     } else if (!a.win && a.mode == UiMode::Grab) {
-        lines.push_back(a.grabbed ? "HOLDING TARGET - TRIGGER TO FOLLOW" : a.near_head ? "SQUEEZE GRIP TO GRAB" : "REACH FOR THE ROBOT HEAD");
+        lines.push_back(a.grabbed ? (a.ghost_reach ? "HOLDING TARGET - TRIGGER TO FOLLOW" : "OUT OF REACH - ARM STOPS AT THE EDGE") : a.near_head ? "SQUEEZE GRIP TO GRAB" : "REACH FOR THE ROBOT HEAD");
     }
     if (!a.cfg.warnings.empty()) lines.push_back("CONFIG: " + std::to_string(a.cfg.warnings.size()) + " ERROR(S), SEE LOG.TXT");
     lines.push_back("MENU = WINDOW   B = MODE");
@@ -1040,7 +1112,7 @@ void draw_arm(App& a, const gx::Mat4& vp, const Joints& q, bool ghost) {
     const auto& s = a.st;
     Frames f = fk_frames(q, s.model);
     gx::Mat4 base = a.anchor.mat();  // robot base frame (mm) -> world (m)
-    gx::Color g{0.35f, 0.65f, 1.0f, 0.32f};
+    gx::Color g = a.ghost_reach ? gx::Color{0.35f, 0.65f, 1.0f, 0.32f} : gx::Color{1.0f, 0.45f, 0.2f, 0.35f};  // orange: can't reach
     for (int k = 0; k < 7; k++) {
         gx::Mat4 m = gx::mul(base, gx::from_pose(f[k].R, f[k].p));
         if (a.arm.has_stl[k]) {
@@ -1087,25 +1159,6 @@ void draw_scene(App& a, const gx::Mat4& vp) {
         a.shader.draw(a.text, vp, a.text_model, state_color(s), false);
     }
 
-    if (a.win) {  // the window: upload this frame's batches and draw them
-        gx::Mat4 m = gx::mul(gx::from_pose(a.win_pose.R, a.win_pose.p), gx::scale(0.001f, 0.001f, 0.001f));
-        for (int c = 0; c < ui::kCols; c++) {
-            if (c == ui::Bg) continue;  // drawn in the translucent pass
-            a.ui_fill[c].upload(a.ui.fill[c], GL_DYNAMIC_DRAW);
-            a.ui_text[c].upload(a.ui.text[c], GL_DYNAMIC_DRAW);
-            a.shader.draw(a.ui_fill[c], vp, m, ui::color(static_cast<ui::Col>(c)), false);
-            a.shader.draw(a.ui_text[c], vp, m, ui::color(static_cast<ui::Col>(c)), false);
-        }
-    }
-    if (a.laser) {
-        a.shader.draw(a.cyl, vp, gx::segment(a.laser_from, a.laser_to, 0.002f), {0.4f, 0.8f, 1.0f, 1}, false);
-        V3 e = a.laser_to;
-        a.shader.draw(a.sphere, vp, gx::mul(gx::translate(e.x, e.y, e.z), gx::scale(0.01f, 0.01f, 0.01f)), {1, 1, 1, 1}, false);
-    }
-    if (a.win && a.tab == App::TAlign && a.have_tip) {  // the point to touch the flange with
-        V3 p = a.tip;
-        a.shader.draw(a.sphere, vp, gx::mul(gx::translate(p.x, p.y, p.z), gx::scale(0.012f, 0.012f, 0.012f)), {1, 0.9f, 0.1f, 1}, false);
-    }
 }
 
 // Translucent things last, without writing depth, so the solid arm shows through.
@@ -1115,11 +1168,6 @@ void draw_translucent(App& a, const gx::Mat4& vp) {
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);  // premultiplied
     glDepthMask(GL_FALSE);
     if (a.show_ghost) draw_arm(a, vp, a.ghost_q, true);
-    if (a.win) {  // window background, slightly see-through
-        gx::Mat4 m = gx::mul(gx::from_pose(a.win_pose.R, a.win_pose.p), gx::scale(0.001f, 0.001f, 0.001f));
-        a.ui_fill[ui::Bg].upload(a.ui.fill[ui::Bg], GL_DYNAMIC_DRAW);
-        a.shader.draw(a.ui_fill[ui::Bg], vp, m, ui::color(ui::Bg), false);
-    }
     if (!a.win && a.mode == UiMode::Grab && a.near_head && !a.grabbed) {  // halo: "you can grab here"
         V3 h = head_world(a);
         a.shader.draw(a.sphere, vp, gx::mul(gx::translate(h.x, h.y, h.z), gx::scale(0.16f, 0.16f, 0.16f)), {0.3f, 0.9f, 1.0f, 0.18f});
@@ -1130,6 +1178,25 @@ void draw_translucent(App& a, const gx::Mat4& vp) {
     (void)s;
     glDepthMask(GL_TRUE);
     glDisable(GL_BLEND);
+}
+
+// The window goes last: it is drawn over everything behind it, while the arm in front of it still hides it.
+void draw_window(App& a, const gx::Mat4& vp) {
+    if (a.win) {
+        gx::Mat4 m = gx::mul(gx::from_pose(a.win_pose.R, a.win_pose.p), gx::scale(0.001f, 0.001f, 0.001f));
+        a.ui_gl.draw(a.ui.verts, gx::mul(vp, m), a.srgb ? 2.2f : 1.0f);
+        glDisable(GL_BLEND);
+        glUseProgram(a.shader.prog);
+    }
+    if (a.laser) {
+        a.shader.draw(a.cyl, vp, gx::segment(a.laser_from, a.laser_to, 0.002f), {0.4f, 0.8f, 1.0f, 1}, false);
+        V3 e = a.laser_to;
+        a.shader.draw(a.sphere, vp, gx::mul(gx::translate(e.x, e.y, e.z), gx::scale(0.01f, 0.01f, 0.01f)), {1, 1, 1, 1}, false);
+    }
+    if (a.win && a.tab == App::TAlign && a.have_tip) {  // the point to touch the flange with
+        V3 p = a.tip;
+        a.shader.draw(a.sphere, vp, gx::mul(gx::translate(p.x, p.y, p.z), gx::scale(0.012f, 0.012f, 0.012f)), {1, 0.9f, 0.1f, 1}, false);
+    }
 }
 
 bool render(App& a, XrTime t, std::vector<XrCompositionLayerProjectionView>& pviews) {
@@ -1175,6 +1242,7 @@ bool render(App& a, XrTime t, std::vector<XrCompositionLayerProjectionView>& pvi
         gx::Mat4 vp = gx::mul(proj, view);
         draw_scene(a, vp);
         draw_translucent(a, vp);
+        draw_window(a, vp);
 
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};

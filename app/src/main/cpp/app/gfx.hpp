@@ -223,16 +223,19 @@ struct Shader {
         const char* vs = R"(#version 300 es
 layout(location=0) in vec3 p; layout(location=1) in vec3 n;
 uniform mat4 mvp; uniform mat4 model; out vec3 vn; out vec3 wp;
-void main() { vn = mat3(model) * n; wp = (model * vec4(p, 1.0)).xyz; gl_Position = mvp * vec4(p, 1.0); })";
+// normalised here, in full precision: the model matrix scales mm to m, and a 0.001-long normal squared underflows
+// in the fragment shader's medium precision on the Quest GPU (NaN lighting = a white arm)
+void main() { vec3 m = mat3(model) * n; float l = length(m); vn = l > 0.0 ? m / l : vec3(0.0, 1.0, 0.0);
+  wp = (model * vec4(p, 1.0)).xyz; gl_Position = mvp * vec4(p, 1.0); })";
         // lit: 0 = flat colour (text, glow), 1 = painted metal (Blinn-Phong + sky/ground ambient)
         const char* fs = R"(#version 300 es
-precision mediump float;
+precision highp float;
 in vec3 vn; in vec3 wp; uniform vec4 color; uniform float lit; uniform float gamma; uniform vec3 eye; out vec4 o;
 void main() {
   vec3 base = pow(color.rgb, vec3(gamma));
   vec3 c = base;
   if (lit > 0.5) {
-    vec3 N = normalize(vn);
+    vec3 N = length(vn) > 1e-3 ? normalize(vn) : vec3(0.0, 1.0, 0.0);
     vec3 V = normalize(eye - wp);
     if (dot(N, V) < 0.0) N = -N;  // meshes without consistent winding
     vec3 L = normalize(vec3(0.35, 1.0, 0.45));

@@ -45,6 +45,14 @@ move your hand back, hold again.
 whole arm will take. Hold the **trigger** and the real arm follows (live while you keep holding the grip). Let go
 of the grip and the target stays where you left it. Right thumbstick click puts the target back on the robot.
 
+**How the arm follows (MIRROR, GRAB and the Jog tab's Base X Y Z / Base rotate).** The headset works out the joint
+angles itself, a small step at a time from the previous angles, and streams joints to the robot. So the arm never
+flips to a different configuration, every joint stays 2° (`joint_margin_deg`) inside the Zu 7's real limits
+(J1 ±360°, J2 −85°…265°, J3 ±175°, J4 −85°…265°, J5 ±360°, J6 ±360°), and no joint turns faster than
+`ik_joint_speed_deg_s` (90°/s). If you drag the target out of reach, past a limit or through a singularity, the arm
+stops at the closest pose it can reach (the GRAB ghost turns orange and the HUD says so) and carries on once the
+target is reachable again.
+
 **JOINT** (one joint at a time): right thumbstick **left/right** chooses a joint (a yellow ring marks it, the HUD
 shows `[J3 -91.3]`), hold the **trigger** and push the thumbstick **up/down** to turn it. Speed scales with how far
 you push, up to `joint_speed_deg_s` (30°/s by default). It stops 2° short of each joint limit.
@@ -54,7 +62,8 @@ red = E-STOP. A short status line floats above your left controller.
 
 ### The control window
 
-Press **Menu (≡)** and a window opens in front of you (like the JAKA Weld app's tabs). Point with the right
+Press **Menu (≡)** and a window opens in front of you, laid out and coloured like the JAKA Weld app (Roboto text,
+rounded cards; text stays sharp at any distance). Point with the right
 controller (a blue laser) and press the **trigger** to click. Squeeze the **grip** on the title bar to drag the window
 somewhere else; press Menu again or the red **X** to close it. While the window is open the hand modes are paused;
 the robot moves only from the Jog buttons.
@@ -116,7 +125,10 @@ address the JAKA App connects to on that network.
    can hold port 10001; a second one takes over from the first. The JAKA App can stay open.
 2. Press **Menu (≡)**. On the **SETUP** tab type the robot's address on the keypad (for example 10.5.5.100),
    choose **REAL ROBOT**, press **CONNECT**. Set a low speed on the **SETTINGS** tab for the first tests.
-3. The status says `connecting to ...`, then `robot ready`. On connect the app powers on and enables the robot,
+3. The status says `connecting to ...`, then `robot ready`. The app reads the robot's joints, position and
+   power state by asking over port 10001, like the JAKA Weld app, so it works whatever the controller's port-10000
+   status push is set to (the factory setting can be once every 2 s). Port 10000 is used for extra flags (e-stop,
+   mode, frames) when it sends them; MONITOR shows "Status push: live" or "none (polling)". On connect the app powers on and enables the robot,
    reads its kinematic model (`get_dh_param`) and tool offset, checks which way round the arm model is (below), sets
    the network watchdog and the servo smoothing filter, and enters servo mode at the robot's current pose. The
    virtual arm takes the robot's real joint angles. Nothing moves until you hold the trigger or a Jog button.
@@ -133,7 +145,8 @@ computes the flange position both ways and compares it with the TCP the robot re
 | `permission denied - check the control source` | Another device holds control. Check the JAKA App's control source setting. |
 | `lost connection to robot (another app took port 10001?)` | Close the JAKA Weld app or other TCP/IP clients, then hold Y. |
 | `robot protective stop` / `emergency stop is pressed` | Fix the cause on the robot, release the e-stop, then hold Y. |
-| `no status from robot (Wi-Fi?)` | Weak or busy Wi-Fi. Move the router closer, or use option B. |
+| `robot does not answer position requests on port 10001` | Another client holds port 10001, or the cabinet is still booting. |
+| `robot position updates stopped (Wi-Fi?)` | Weak or busy Wi-Fi. Move the router closer, or use option B. |
 
 First real run: someone at the **physical e-stop**, nobody within reach, a tight workspace box, low speed.
 `log.txt` (next to config.txt) records every non-streaming reply from the controller.
@@ -164,7 +177,7 @@ adb pull /sdcard/Android/data/com.questjaka.teleop/files/config.txt
 adb push config.txt /sdcard/Android/data/com.questjaka.teleop/files/config.txt
 ```
 
-Useful ones: `ws_min` / `ws_max` (workspace box), `max_lin_speed_mm_s`, `joint_speed_deg_s`, `jog_lin_speed_mm_s`, `jog_rot_speed_deg_s`,
+Useful ones: `ws_min` / `ws_max` (workspace box), `joint_min` / `joint_max` / `joint_margin_deg`, `ik_joint_speed_deg_s`, `poll_ms`, `max_lin_speed_mm_s`, `joint_speed_deg_s`, `jog_lin_speed_mm_s`, `jog_rot_speed_deg_s`,
 `model_mirror`, `tool_id` (select a calibrated tool frame on connect), `servo_filter`, `watchdog_ms`. Bad lines are ignored, keep their default, and show
 as "CONFIG: N ERRORS" in the headset.
 
@@ -195,6 +208,12 @@ python test_step_to_meshes.py
 `test_core` runs the control loop against a fake JAKA controller over real sockets: the connect sequence, Cartesian
 and joint streaming, mode switching, rejected commands, lost status and reset. The converter test builds a STEP
 assembly with OpenCascade and checks every part lands on the right joint.
+
+## Window font
+
+The window text is Roboto (SIL Open Font License, `app/src/main/assets/Roboto-OFL.txt`), packed into a
+signed-distance-field atlas `app/src/main/assets/ui_font.sdf` by `tools/make_ui_font.py` (needs numpy, scipy, Pillow,
+fontTools). Only needed again to add characters.
 
 ## Known limits
 
