@@ -36,7 +36,9 @@ struct FakeJaka {
     std::mutex m;
     std::vector<std::string> cmds;  // every cmdName received, in order
     std::string last_servo, last_servo_j;
-    double q_deg[6] = {-14.8, 87, -91.3, 94.3, 90, -104.8};
+    double q_deg[6] = {14.8, 87, -91.3, 94.3, -90, 104.8};
+    std::string tool = "[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]";
+    int user_id = 0;
     double tcp[6] = {450, 0, 350, 180, 0, 0};  // mm, deg (updated from the model in main)
     int lfd_c, lfd_s;
     std::thread tc, ts;
@@ -80,6 +82,7 @@ struct FakeJaka {
                             if (name == "servo_j") last_servo_j = obj;
                         }
                         std::string extra;
+                        if (name == "get_curr_tool_offset") extra = ",\"tool_offset\": " + tool;
                         if (name == "get_version") extra = ",\"robot_name\":\"JAKA Zu 7\",\"version\":\"2.1.4\"";
                         if (name == "get_dh_param")  // integer errorCode, as some controllers send it
                             extra = ",\"dh_param\": [[0.0, 90.0, 0.0, 0.0, 90.0, -90.0], [0.0, 0.0, 360.0, 303.5, 0.0, 0.0],"
@@ -101,9 +104,10 @@ struct FakeJaka {
                         char b[512];
                         std::snprintf(b, sizeof b,
                                       "{\"len\":1,\"joint_actual_position\":[%f,%f,%f,%f,%f,%f],\"x\":{\"s\":\"a}b\"},"
-                                      "\"actual_position\":[%f,%f,%f,%f,%f,%f],\"emergency_stop\":0,\"protective_stop\":0}",
+                                      "\"actual_position\":[%f,%f,%f,%f,%f,%f],\"emergency_stop\":0,\"protective_stop\":0,"
+                                      "\"powered_on\":1,\"enabled\":true,\"inpos\":false,\"task_mode\":2,\"current_user_id\":%d,\"errcode\":\"0x0\"}",
                                       q_deg[0], q_deg[1], q_deg[2], q_deg[3], q_deg[4], q_deg[5],
-                                      tcp[0], tcp[1], tcp[2], tcp[3], tcp[4], tcp[5]);
+                                      tcp[0], tcp[1], tcp[2], tcp[3], tcp[4], tcp[5], user_id);
                         if (send(fd, b, std::strlen(b), MSG_NOSIGNAL) < 0) break;
                     }
                     sleep_ms(8);
@@ -135,11 +139,24 @@ int main() {
       CHECK(c.warnings.size() == 1 && c.tool_id == 3 && c.joint_speed_deg_s == 30 && c.dh[3].d == -115 && std::fabs(c.dh[3].offset - kDeg) < 1e-12); }
     CHECK(cfg.robot_ip == "10.5.5.100");
 
-    // ---- Zu 7 model matches JAKA's CAD zero pose ----
+    // ---- Zu 7 models: as JAKA reports it, and mirrored (wrist on the side the real robot has it) ----
     {
         Frames z = fk_frames(Joints{}, cfg.dh);
         CHECK(norm(z[1].p - V3{0, 0, 120.15}) < 1e-9 && norm(z[4].p - V3{663.5, 115.01, 120.15}) < 1e-9);
         CHECK(norm(z[6].p - V3{663.5, 8.01, 6.65}) < 1e-9 && z[6].R.col(2).y < -0.999);  // flange points -Y
+        Frames m = fk_frames(Joints{}, cfg.model());
+        CHECK(cfg.model_mirror && norm(m[4].p - V3{663.5, -115.01, 120.15}) < 1e-9 && norm(m[6].p - V3{663.5, -8.01, 6.65}) < 1e-9);
+        // mirrored chain = the reported one reflected in the XZ plane, with joints 1 and 5 turning the other way
+        Joints q{0.3, 1.1, -0.7, 0.4, 0.9, -1.2}, qm{-0.3, 1.1, -0.7, 0.4, -0.9, -1.2};
+        Frames fa = fk_frames(q, cfg.dh), fb = fk_frames(qm, cfg.model());
+        for (int k = 1; k < 7; k++) CHECK(norm(fb[k].p - V3{fa[k].p.x, -fa[k].p.y, fa[k].p.z}) < 1e-6);
+        // model check: picks whichever model reproduces the robot's TCP with the tool offset
+        Pose tool{rpy_to_R(0, 0, 30 * kDeg), {0, 0, 130}};
+        Pose tcp_b = fk_frames(q, cfg.model())[6] * tool;
+        ModelCheck mc = check_model(cfg.dh, cfg.model(), q, tool, tcp_b);
+        CHECK(mc.pick == 1 && mc.err_b < 1e-6 && mc.err_a > 20);
+        CHECK(check_model(cfg.dh, cfg.model(), q, tool, fk_frames(q, cfg.dh)[6] * tool).pick == 0);
+        CHECK(check_model(cfg.dh, cfg.model(), q, Pose{}, tcp_b).pick == -1);  // wrong tool offset: undecided
         DHTable d;
         CHECK(parse_dh_param("{\"dh_param\": [[0.0, 90.0, 0.0, 0.0, 90.0, -90.0],[0,0,360,303.5,0,0],[120.15,0,0,-115.01,113.5,107],[0,0,0,0,0,0]]}", d));
         for (int i = 0; i < 6; i++) CHECK(std::fabs(d[i].alpha - cfg.dh[i].alpha) < 1e-9 && d[i].a == cfg.dh[i].a && d[i].d == cfg.dh[i].d);
@@ -187,15 +204,15 @@ int main() {
     for (int k = 0; k < 300; k++) {
         Joints g = q;
         for (auto& v : g) v += small(rng);
-        Pose T = fk_frames(g, cfg.dh)[6];
-        q = ik(T.p, T.R, q, cfg.dh, cfg.joint_limits);
-        CHECK(norm(fk_frames(q, cfg.dh)[6].p - T.p) < 0.1);
+        Pose T = fk_frames(g, cfg.model())[6];
+        q = ik(T.p, T.R, q, cfg.model(), cfg.joint_limits);
+        CHECK(norm(fk_frames(q, cfg.model())[6].p - T.p) < 0.1);
     }
-    { Pose T = fk_frames(cfg.sim_start, cfg.dh)[6]; CHECK(T.R.m[2][2] < -0.99 && T.p.x > 350); }  // sim starts tool-down
+    { Pose T = fk_frames(cfg.sim_start, cfg.model())[6]; CHECK(T.R.m[2][2] < -0.99 && T.p.x > 350); }  // sim starts tool-down
 
     // ---- limiter ----
     {
-        Pose p0 = fk_frames(cfg.sim_start, cfg.dh)[6];
+        Pose p0 = fk_frames(cfg.sim_start, cfg.model())[6];
         Limiter L(cfg);
         L.reset(p0.p, p0.R);
         double dt = 1 / cfg.rate_hz, t = 0;
@@ -229,6 +246,37 @@ int main() {
         CHECK(norm(L.clamp_workspace({0, 0, 400}) - V3{cfg.min_xy_mm, 0, 400}) < 1e-9);
     }
 
+    // ---- robot parked outside the workspace (upright, close to the column): it must still follow ----
+    {
+        Limiter L(cfg);
+        V3 park{60, -115, 950};  // above ws_max z, inside min_xy, beyond reach
+        M3 R0;
+        L.reset(park, R0);
+        CHECK(L.outside_workspace());
+        double dt = 1 / cfg.rate_hz, t = 0;
+        auto step = [&](V3 hand) { t += dt; L.on_cmd(Mode::Mirror, true, hand, R0, t); L.tick(t, dt); };
+        L.on_cmd(Mode::Mirror, false, {}, R0, t);
+        V3 hand{0, 0, 1000};
+        for (int k = 0; k < 125; k++) step(hand + V3{k * 2.0, 0, -k * 2.0});  // move out and down: 250 mm each
+        CHECK(L.engaged && L.cmd_p.x > park.x + 100 && L.cmd_p.z < park.z - 100);  // followed, no glitch latch
+        V3 before = L.cmd_p;
+        for (int k = 0; k < 50; k++) step(hand + V3{250, 0, -250} + V3{0, 0, k * 10.0});  // try to go up past where it started
+        V3 sh{0, 0, cfg.dh[0].d};
+        double start_reach = norm(park - sh);
+        CHECK(L.cmd_p.z <= park.z + 1e-6 && norm(L.cmd_p - sh) <= std::max(cfg.max_reach_mm, start_reach) + 1e-6);
+        CHECK(norm(L.cmd_p - before) > 1);  // still moving: not latched
+        // jog: velocity in the base frame, stops on release
+        L.on_jog(false, {}, {}, t);
+        V3 j0 = L.cmd_p;
+        for (int k = 0; k < 125; k++) { t += dt; L.on_jog(true, {-40, 0, 0}, {}, t); L.tick(t, dt); }
+        CHECK(std::fabs(L.cmd_p.x - (j0.x - 40)) < 1 && std::fabs(L.cmd_p.y - j0.y) < 1e-9);
+        L.on_jog(false, {}, {}, t);
+        L.tick(t + dt, dt);
+        V3 j1 = L.cmd_p;
+        L.tick(t + 2 * dt, dt);
+        CHECK(norm(L.cmd_p - j1) < 1e-9);
+    }
+
     // ---- controller, simulation ----
     std::vector<std::string> logs;
     std::mutex lm;
@@ -236,7 +284,7 @@ int main() {
     {
         Controller C(cfg, log);
         CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 1));
-        Pose p0 = fk_frames(cfg.sim_start, cfg.dh)[6];
+        Pose p0 = fk_frames(cfg.sim_start, cfg.model())[6];
         V3 hand{0, 0, 1000};
         C.on_cmd(Mode::Mirror, false, hand, p0.R);
         for (int k = 0; k < 100; k++) { C.on_cmd(Mode::Mirror, true, hand + V3{0, 0, k * 0.5}, p0.R); sleep_ms(8); }
@@ -254,6 +302,16 @@ int main() {
         CHECK(s.target_q[0] == s.q[0]);  // sim follows the joint target exactly
         for (int k = 0; k < 5; k++) { C.on_cmd(Mode::Mirror, false, hand, p0.R); sleep_ms(8); }
         CHECK(wait_for([&] { return C.state().kind == Kind::Cart && !C.state().busy; }, 1));
+        // window jog and power actions (simulation)
+        for (int k = 0; k < 5; k++) { C.on_jog(false, {}, {}); sleep_ms(8); }
+        CHECK(wait_for([&] { return C.state().kind == Kind::Cart && !C.state().busy; }, 1));
+        V3 jp = C.state().tcp;
+        for (int k = 0; k < 60; k++) { C.on_jog(true, {0, 0, 50}, {}); sleep_ms(8); }
+        CHECK(C.state().tcp.z > jp.z + 15);
+        C.action(Action::Disable);
+        CHECK(wait_for([&] { return C.state().estop && !C.state().robot.enabled; }, 1));
+        C.action(Action::Enable);
+        CHECK(wait_for([&] { return !C.state().estop && C.state().robot.enabled; }, 1));
         C.estop("test");
         CHECK(C.state().estop && !C.state().engaged);
         C.reset();
@@ -266,7 +324,7 @@ int main() {
         {   // status consistent with the model
             Joints q;
             for (int i = 0; i < 6; i++) q[i] = J.q_deg[i] * kDeg;
-            Pose T = fk_frames(q, cfg.dh)[6];
+            Pose T = fk_frames(q, cfg.model())[6];
             V3 r = R_to_rpy(T.R);
             double v[6] = {T.p.x, T.p.y, T.p.z, r.x / kDeg, r.y / kDeg, r.z / kDeg};
             for (int i = 0; i < 6; i++) J.tcp[i] = v[i];
@@ -278,11 +336,14 @@ int main() {
             Controller C(c, log);
             CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
             auto L = J.log();
-            std::vector<std::string> expect = {"get_version", "power_on", "enable_robot", "get_dh_param", "set_network_exception_handle",
+            std::vector<std::string> expect = {"get_version", "power_on", "enable_robot", "get_dh_param", "set_network_exception_handle", "get_curr_tool_offset",
                                                "servo_move0", "clear_error", "enable_robot", "set_servo_move_filter4", "servo_move1"};
             CHECK(L.size() >= expect.size() && std::equal(expect.begin(), expect.end(), L.begin()));
             auto s = C.state();
             CHECK(s.info == "JAKA Zu 7 2.1.4");
+            CHECK(s.model_note.rfind("MODEL CHECK OK: MIRRORED", 0) == 0);  // status TCP was made with the mirrored model
+            CHECK(s.robot.valid && s.robot.powered && s.robot.enabled && s.robot.task_mode == 2 && s.robot.errcode == "0x0");
+            CHECK(norm(s.frames[6].p - s.actual_tcp.p) < 1e-2);
             CHECK(std::fabs(s.q[1] - 87 * kDeg) < 1e-6);                            // joints from status, deg -> rad
             CHECK(norm(s.tcp - V3{J.tcp[0], J.tcp[1], J.tcp[2]}) < 1e-3 && s.tcpR.m[2][2] < -0.999);  // start pose from status
             CHECK(norm(s.frames[6].p - s.tcp) < 1e-2);                              // model read from the robot agrees
@@ -295,7 +356,7 @@ int main() {
             CHECK(wait_for([&] { return C.state().kind == Kind::Joint && !C.state().busy && J.count("servo_j") > 5; }, 3));
             CHECK(J.count("set_servo_move_filter2") == 1 && J.count("servo_move1") == 2);
             { std::lock_guard<std::mutex> g(J.m); CHECK(json_number_array(J.last_servo_j, "jointPosition", v, 6)); }
-            CHECK(std::fabs(v[1] - 87) < 1e-4 && std::fabs(v[5] + 104.8) < 1e-4);  // holds the measured joints, degrees
+            CHECK(std::fabs(v[1] - 87) < 1e-4 && std::fabs(v[5] - 104.8) < 1e-4);  // holds the measured joints, degrees
             for (int k = 0; k < 10; k++) { C.on_cmd(Mode::Mirror, false, {}, M3{}); sleep_ms(8); }
             CHECK(wait_for([&] { return C.state().kind == Kind::Cart && !C.state().busy; }, 3));
             J.fail_servo = true;  // controller rejects a command
@@ -316,7 +377,45 @@ int main() {
             C.reset();
             CHECK(wait_for([&] { return !C.state().estop; }, 3));
         }
+        sleep_ms(50);
         CHECK(J.log().back() == "stop_program");  // shutting the app down stops the robot
+    }
+
+    // ---- connect: robot's TCP matches the reported model (with a tool), user frame active ----
+    {
+        FakeJaka J;
+        J.tool = "[0.0, 0.0, 130.0, 0.0, 0.0, -90.0]";
+        Joints q;
+        for (int i = 0; i < 6; i++) q[i] = J.q_deg[i] * kDeg;
+        Pose T = fk_frames(q, cfg.dh)[6] * Pose{rpy_to_R(0, 0, -90 * kDeg), {0, 0, 130}};
+        V3 r = R_to_rpy(T.R);
+        double v[6] = {T.p.x, T.p.y, T.p.z, r.x / kDeg, r.y / kDeg, r.z / kDeg};
+        for (int i = 0; i < 6; i++) J.tcp[i] = v[i];
+        J.user_id = 2;
+        Config c;
+        c.parse("sim = 0\nrobot_ip = 127.0.0.1\ncmd_port = " + std::to_string(J.cmd_port) + "\nstatus_port = " + std::to_string(J.status_port) + "\n");
+        Controller C(c, log);
+        CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
+        auto s = C.state();
+        CHECK(s.model_note.rfind("MODEL CHECK OK: ROBOT'S DH AS REPORTED", 0) == 0);  // checked OK, so user frame doesn't block
+        CHECK(s.robot.user_id == 2);
+    }
+    {
+        FakeJaka J;
+        J.tool = "[0.0, 0.0, 999.0, 0.0, 0.0, 0.0]";  // doesn't fit either model: undecided
+        J.user_id = 1;
+        Config c;
+        c.parse("sim = 0\nrobot_ip = 127.0.0.1\ncmd_port = " + std::to_string(J.cmd_port) + "\nstatus_port = " + std::to_string(J.status_port) + "\n");
+        Controller C(c, log);
+        CHECK(wait_for([&] { return C.state().msg.find("user frame 1") != std::string::npos; }, 3));
+        auto s = C.state();
+        CHECK(s.estop && s.connected && s.model_note.rfind("MODEL CHECK UNDECIDED", 0) == 0);  // Cartesian refused
+        CHECK(J.count("servo_move1") == 0);
+        for (int k = 0; k < 10; k++) { C.on_joint(false, 0, 0); sleep_ms(8); }  // joint mode is still allowed
+        C.reset();
+        CHECK(wait_for([&] { return C.state().kind == Kind::Joint && !C.state().estop; }, 3));
+        C.action(Action::Disconnect);
+        CHECK(wait_for([&] { return !C.state().connected; }, 2));
     }
 
     // ---- controller, robot unreachable ----

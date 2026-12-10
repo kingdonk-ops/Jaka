@@ -49,12 +49,18 @@ using DHTable = std::array<DH, 6>;
 using Joints = std::array<double, 6>;
 using Frames = std::array<Pose, 7>;  // base, joint frames 1..6 (last = flange)
 
-// JAKA Zu 7. Checked against JAKA's STEP model: at all-zero joints the arm lies along +X at shoulder height
-// 120.15 mm, wrist offset +115.01 mm in Y, flange at (663.5, 8.01, 6.65) pointing -Y. With a real robot the
-// app reads the controller's own values (get_dh_param) and uses those instead.
+// JAKA Zu 7 in the form JAKA's controller reports DH tables (see the TCP/IP protocol's get_dh_param example).
 inline DHTable zu7_dh() {
     return {{{0, 0, 120.15, 0}, {90 * kDeg, 0, 0, 0}, {0, 360, 0, 0},
              {0, 303.5, -115.01, 0}, {90 * kDeg, 0, 113.5, 0}, {-90 * kDeg, 0, 107.0, 0}}};
+}
+
+// The same arm with the wrist offset on the other side (d4 and alpha6 flipped). This is the libjaka driver's Zu 7
+// model, and it matches photos of the real robot. The app tests both against the robot's reported TCP on connect.
+inline DHTable mirror_dh(DHTable d) {
+    d[3].d = -d[3].d;
+    d[5].alpha = -d[5].alpha;
+    return d;
 }
 
 inline Pose dh_pose(const DH& h, double theta) {

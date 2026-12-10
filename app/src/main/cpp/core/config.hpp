@@ -25,7 +25,9 @@ watchdog_ms = 1000            # controller stops the program if the link drops t
 # ---------- safety ----------
 max_lin_speed_mm_s = 150      # start slow; raise once you trust the setup
 max_ang_speed_deg_s = 45
-joint_speed_deg_s = 30        # Joint mode jog speed (robot limit 180)
+joint_speed_deg_s = 30        # Joint mode / joint jog speed (robot limit 180)
+jog_lin_speed_mm_s = 50       # window jog speed, linear (capped by max_lin_speed_mm_s)
+jog_rot_speed_deg_s = 15      # window jog speed, rotation
 joint_margin_deg = 2          # Joint mode stops this far inside each joint limit
 timeout_s = 0.15              # app stops sending this long (paused, crashed) -> hold, trigger must be re-pressed
 status_timeout_s = 0.5        # no status from the robot this long -> E-STOP
@@ -45,9 +47,10 @@ mdh3 = 0    360   0       0
 mdh4 = 0    303.5 -115.01 0
 mdh5 = 90   0     113.5   0
 mdh6 = -90  0     107     0
+model_mirror = 1              # 1 = wrist on the side the real Zu 7 has it (used until the robot's own check decides)
 joint_min = -360 -85 -175 -85 -360 -360
 joint_max =  360 265  175 265  360  360
-sim_start = -14.8 87 -91.3 94.3 90 -104.8  # degrees: tool pointing down, 450 mm in front
+sim_start = 14.8 87 -91.3 94.3 -90 104.8   # degrees: tool pointing down, 450 mm in front
 
 # ---------- display ----------
 passthrough = 1               # see the real room
@@ -62,9 +65,10 @@ struct Config {
     double rate_hz = 125;
     double max_lin_speed_mm_s = 150, max_ang_speed_deg_s = 45, timeout_s = 0.15, status_timeout_s = 0.5;
     double max_jump_mm = 80, mirror_scale = 1.0;
-    double joint_speed_deg_s = 30, joint_margin_deg = 2;
+    double joint_speed_deg_s = 30, joint_margin_deg = 2, jog_lin_speed_mm_s = 50, jog_rot_speed_deg_s = 15;
     int tool_id = -1, watchdog_ms = 1000;
-    bool servo_filter = true;
+    bool servo_filter = true, model_mirror = true;
+    DHTable model() const { return model_mirror ? mirror_dh(dh) : dh; }  // model for display and simulation
     V3 ws_min{-700, -700, 50}, ws_max{700, 700, 900};
     double max_reach_mm = 780, min_xy_mm = 150;
     DHTable dh = zu7_dh();
@@ -146,6 +150,9 @@ private:
             return true;
         }
         if (k.size() == 3 && k[0] == 'd' && k[1] == 'h' && k[2] >= '1' && k[2] <= '6') return true;  // old model format: ignored
+        if (k == "model_mirror") { if (!rd(v, b)) return false; model_mirror = b != 0; return true; }
+        if (k == "jog_lin_speed_mm_s") return rdr(v, jog_lin_speed_mm_s, 1, 500);
+        if (k == "jog_rot_speed_deg_s") return rdr(v, jog_rot_speed_deg_s, 1, 90);
         if (k == "servo_filter") { if (!rd(v, b)) return false; servo_filter = b != 0; return true; }
         if (k == "tool_id") { double t = 0; if (!rdr(v, t, -1, 15)) return false; tool_id = static_cast<int>(t); return true; }
         if (k == "watchdog_ms") { double t = 0; if (!rdr(v, t, 0, 10000)) return false; watchdog_ms = static_cast<int>(t); return true; }

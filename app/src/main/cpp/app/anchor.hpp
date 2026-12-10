@@ -39,6 +39,19 @@ struct Anchor {
         yaw = std::atan2(-fwd.x, -fwd.z);
         return true;
     }
+    // Two-point alignment: the same physical point (the flange) touched with the controller at two robot poses.
+    // r = where the robot says the point is (mm, base frame), w = where the controller was (m, world).
+    // Solves the base position and heading (the floor is level). Returns the fit error in mm (how much the two
+    // distances disagree), or -1 if the points are too close together sideways to give a heading.
+    double fit(V3 r1, V3 w1, V3 r2, V3 w2) {
+        M3 Mt = robot_from_xr().T();
+        V3 v1 = Mt * (r1 * 0.001), v2 = Mt * (r2 * 0.001), dv = v2 - v1, dw = w2 - w1;
+        if (std::hypot(dv.x, dv.z) < 0.1 || std::hypot(dw.x, dw.z) < 0.05) return -1;
+        yaw = std::atan2(-dw.z, dw.x) - std::atan2(-dv.z, dv.x);
+        M3 Y = yaw_R();
+        pos = ((w1 - Y * v1) + (w2 - Y * v2)) * 0.5;
+        return std::fabs(norm(dw) - norm(dv)) * 1000.0;
+    }
 };
 
 }  // namespace tk

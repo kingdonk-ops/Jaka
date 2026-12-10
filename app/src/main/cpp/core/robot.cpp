@@ -9,6 +9,8 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cmath>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -52,6 +54,8 @@ bool json_number_array(const std::string& msg, const char* key, double* out, int
 bool json_number(const std::string& msg, const char* key, double& out) {
     size_t at = find_value(msg, key);
     if (at == std::string::npos) return false;
+    if (msg.compare(at, 4, "true") == 0) { out = 1; return true; }
+    if (msg.compare(at, 5, "false") == 0) { out = 0; return true; }
     if (msg[at] == '"') at++;  // some fields are numbers sent as strings
     char* end;
     double v = std::strtod(msg.c_str() + at, &end);
@@ -113,13 +117,53 @@ bool parse_dh_param(const std::string& reply, DHTable& out) {
     return true;
 }
 
+ModelCheck check_model(const DHTable& a, const DHTable& b, const Joints& q, const Pose& tool, const Pose& tcp) {
+    auto err = [&](const DHTable& m) {
+        Pose p = fk_frames(q, m)[6] * tool;
+        return norm(p.p - tcp.p) + norm(log_so3(p.R * tcp.R.T())) / kDeg;  // mm + degrees
+    };
+    ModelCheck c;
+    c.err_a = err(a);
+    c.err_b = err(b);
+    double lo = std::min(c.err_a, c.err_b), hi = std::max(c.err_a, c.err_b);
+    if (lo < 5 && hi > 3 * lo + 10) c.pick = c.err_a <= c.err_b ? 0 : 1;
+    return c;
+}
+
+static std::string fmt1(double v) { char b[32]; std::snprintf(b, sizeof b, "%.1f", v); return b; }
+
 // ---------------- SimRobot ----------------
 
 SimRobot::SimRobot(const Config& c) : cfg(c), q(c.sim_start) {}
 
 void SimRobot::connect() { q = cfg.sim_start; }
 
-void SimRobot::send_p(const Pose& tcp) { q = ik(tcp.p, tcp.R, q, cfg.dh, cfg.joint_limits); }
+void SimRobot::send_p(const Pose& tcp) { q = ik(tcp.p, tcp.R, q, cfg.model(), cfg.joint_limits); sent++; }
+
+RobotStatus SimRobot::status() {
+    RobotStatus s;
+    s.valid = true;
+    s.powered = powered;
+    s.enabled = enabled;
+    s.task_mode = automatic ? 2 : 1;
+    s.tool_id = s.user_id = 0;
+    s.errcode = "0x0";
+    s.inpos = true;
+    return s;
+}
+
+std::string SimRobot::command(Action a) {
+    switch (a) {
+        case Action::PowerOn: powered = true; break;
+        case Action::PowerOff: powered = enabled = false; break;
+        case Action::Enable: if (!powered) return "power on first"; enabled = true; break;
+        case Action::Disable: enabled = false; break;
+        case Action::Auto: automatic = true; break;
+        case Action::Manual: automatic = false; break;
+        default: break;
+    }
+    return "";
+}
 
 // ---------------- JakaRobot ----------------
 
@@ -155,7 +199,7 @@ static int tcp_connect(const std::string& ip, int port, int timeout_ms) {
     return fd;
 }
 
-JakaRobot::JakaRobot(const Config& c, Logger l) : cfg(c), log(std::move(l)), dh(c.dh) {}
+JakaRobot::JakaRobot(const Config& c, Logger l) : cfg(c), log(std::move(l)), dh(c.model()) {}
 JakaRobot::~JakaRobot() { close(); }
 
 void JakaRobot::send_raw(const std::string& json) {
@@ -205,6 +249,7 @@ void JakaRobot::cmd_reader() {
         while (pop_json_object(buf, obj)) {
             std::string name = json_string(obj, "cmdName"), code = json_string(obj, jaka::kErrorCode);
             bool streaming = name == "servo_p" || name == "servo_j";
+            if (streaming) (code == "0" ? n_ok : n_rejected)++;
             std::lock_guard<std::mutex> g(mtx);
             if (!waiting_for.empty() && name == waiting_for) {
                 reply = obj;
@@ -228,18 +273,33 @@ void JakaRobot::status_reader() {
         buf.append(tmp.data(), static_cast<size_t>(n));
         if (buf.size() > (4u << 20)) buf.clear();
         while (pop_json_object(buf, obj)) {
-            double q[6], x[6], es = 0, ps = 0;
+            double q[6], x[6];
             if (!json_number_array(obj, jaka::kStatusJoints, q, 6) || !json_number_array(obj, jaka::kStatusTcp, x, 6)) continue;
-            json_number(obj, jaka::kStatusEstop, es);
-            json_number(obj, jaka::kStatusProtective, ps);
+            RobotStatus s;
+            s.valid = true;
+            auto flag = [&](const char* k) { double f = 0; return json_number(obj, k, f) && f != 0; };
+            auto num = [&](const char* k) { double f = -1; json_number(obj, k, f); return static_cast<int>(f); };
+            s.estop = flag(jaka::kStatusEstop);
+            s.protective = flag(jaka::kStatusProtective);
+            s.powered = flag(jaka::kStatusPowered);
+            s.enabled = flag(jaka::kStatusEnabled);
+            s.inpos = flag(jaka::kStatusInpos);
+            s.drag = flag(jaka::kStatusDrag);
+            s.soft_limit = flag(jaka::kStatusSoftLimit);
+            s.task_mode = num(jaka::kStatusTaskMode);
+            s.tool_id = num(jaka::kStatusToolId);
+            s.user_id = num(jaka::kStatusUserId);
+            s.errcode = json_string(obj, jaka::kStatusErrCode);
+            s.errmsg = json_string(obj, jaka::kStatusErrMsg);
             std::lock_guard<std::mutex> g(mtx);
             for (int i = 0; i < 6; i++) status_q[i] = q[i] * u;
             status_tcp.p = {x[0], x[1], x[2]};
             status_tcp.R = rpy_to_R(x[3] * u, x[4] * u, x[5] * u);
             status_time = now_s();
             have_status = true;
-            if (es != 0) fault_msg = "robot emergency stop is pressed";
-            else if (ps != 0) fault_msg = "robot protective stop (collision?) - fix it, then hold Y to reset";
+            st = s;
+            if (s.estop) fault_msg = "robot emergency stop is pressed";
+            else if (s.protective) fault_msg = "robot protective stop (collision?) - fix it, then hold Y or ENABLE";
         }
     }
 }
@@ -254,6 +314,31 @@ void JakaRobot::wait_status(double timeout_s) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     throw std::runtime_error("no status from robot on port " + std::to_string(cfg.status_port));
+}
+
+// Decide which arm model matches this robot by asking: which one, with the current tool offset, gives exactly the
+// TCP the robot reports? (A mirrored model draws the arm with its joints on the wrong sides.)
+void JakaRobot::choose_model(const DHTable& reported, bool have_reported) {
+    DHTable a = have_reported ? reported : cfg.dh, b = mirror_dh(a);
+    std::string t = request(jaka::get_curr_tool_offset(), "get_curr_tool_offset", 3, false);
+    double o[6];
+    std::string m;
+    DHTable pick = cfg.model_mirror ? b : a;
+    if (!t.empty() && json_number_array(t, jaka::kToolOffset, o, 6)) {
+        Pose tool{rpy_to_R(o[3] * kDeg, o[4] * kDeg, o[5] * kDeg), {o[0], o[1], o[2]}};
+        ModelCheck c = check_model(a, b, joints(), tool, tcp());
+        std::string errs = " (errors " + fmt1(c.err_a) + " / " + fmt1(c.err_b) + ")";
+        if (c.pick == 0) { pick = a; m = "MODEL CHECK OK: ROBOT'S DH AS REPORTED" + errs; }
+        else if (c.pick == 1) { pick = b; m = "MODEL CHECK OK: MIRRORED DH" + errs; }
+        else m = std::string("MODEL CHECK UNDECIDED") + errs + (status().user_id > 0 ? " - USER FRAME ACTIVE?" : "") +
+                 " - USING " + (cfg.model_mirror ? "MIRRORED" : "REPORTED");
+    } else {
+        m = std::string("MODEL CHECK SKIPPED (NO TOOL OFFSET) - USING ") + (cfg.model_mirror ? "MIRRORED" : "REPORTED");
+    }
+    log(m + (have_reported ? "" : " [robot sent no DH, used config]"));
+    std::lock_guard<std::mutex> g(mtx);
+    dh = pick;
+    note = m;
 }
 
 void JakaRobot::connect() {
@@ -271,20 +356,14 @@ void JakaRobot::connect() {
     if (!v.empty()) log("robot: " + info());
     request(jaka::power_on(), "power_on", 20);
     request(jaka::enable_robot(), "enable_robot", 20);
+    DHTable got{};
     std::string d = request(jaka::get_dh_param(), "get_dh_param", 3, false);
-    DHTable got;
-    if (!d.empty() && parse_dh_param(d, got)) {
-        std::lock_guard<std::mutex> g(mtx);
-        dh = got;
-    } else {
-        log("robot did not report its DH parameters; using the Zu 7 model from config.txt");
-    }
+    bool have = !d.empty() && parse_dh_param(d, got);
+    if (!d.empty()) log("robot DH: " + d);
     if (cfg.tool_id >= 0) request(jaka::set_tool_id(cfg.tool_id), "set_tool_id", 3, false);
     if (cfg.watchdog_ms > 0) request(jaka::network_watchdog(cfg.watchdog_ms), "set_network_exception_handle", 3, false);
     wait_status(3.0);
-    double off = norm(fk_frames(joints(), model())[6].p - tcp().p);
-    if (off > 5)
-        log("note: TCP is " + std::to_string(static_cast<int>(off)) + " mm from the flange - expected with a tool offset (tool_id)");
+    choose_model(got, have);
 }
 
 void JakaRobot::arm(Kind k) {
@@ -300,9 +379,39 @@ void JakaRobot::arm(Kind k) {
         request(jaka::filter_off(), "set_servo_move_filter", 3, false);
     }
     wait_status(3.0);
+    if (k == Kind::Cart) {
+        std::lock_guard<std::mutex> g(mtx);
+        if (st.user_id > 0 && note.rfind("MODEL CHECK OK", 0) != 0)
+            throw std::runtime_error("user frame " + std::to_string(st.user_id) +
+                                     " is active on the robot - select user frame 0 (base), or use JOINT mode");
+    }
     request(jaka::servo_move(true), "servo_move", 5);
     std::lock_guard<std::mutex> g(mtx);
     if (!fault_msg.empty()) throw std::runtime_error(fault_msg);
+}
+
+std::string JakaRobot::command(Action a) {
+    try {
+        switch (a) {
+            case Action::PowerOn: request(jaka::power_on(), "power_on", 20); break;
+            case Action::PowerOff:
+                request(jaka::servo_move(false), "servo_move", 5, false);
+                request(jaka::power_off(), "power_off", 20);
+                break;
+            case Action::Enable: request(jaka::enable_robot(), "enable_robot", 20); break;
+            case Action::Disable:
+                request(jaka::servo_move(false), "servo_move", 5, false);
+                request(jaka::disable_robot(), "disable_robot", 20);
+                break;
+            case Action::ClearError: request(jaka::clear_error(), "clear_error", 3); break;
+            case Action::Auto: request(jaka::set_auto_mode(true), "set_auto_manual_mode", 3); break;
+            case Action::Manual: request(jaka::set_auto_mode(false), "set_auto_manual_mode", 3); break;
+            case Action::Disconnect: close(); break;
+        }
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
 }
 
 void JakaRobot::send_p(const Pose& tcp) {
@@ -310,6 +419,7 @@ void JakaRobot::send_p(const Pose& tcp) {
     double u = cfg.angles_in_deg ? 1.0 / kDeg : 1.0;
     double v[6] = {tcp.p.x, tcp.p.y, tcp.p.z, r.x * u, r.y * u, r.z * u};
     send_raw(jaka::servo_p(v));
+    n_sent++;
 }
 
 void JakaRobot::send_j(const Joints& q) {
@@ -317,12 +427,16 @@ void JakaRobot::send_j(const Joints& q) {
     double v[6];
     for (int i = 0; i < 6; i++) v[i] = q[i] * u;
     send_raw(jaka::servo_j(v));
+    n_sent++;
 }
 
 Joints JakaRobot::joints() { std::lock_guard<std::mutex> g(mtx); return status_q; }
 Pose JakaRobot::tcp() { std::lock_guard<std::mutex> g(mtx); return status_tcp; }
 DHTable JakaRobot::model() { std::lock_guard<std::mutex> g(mtx); return dh; }
+RobotStatus JakaRobot::status() { std::lock_guard<std::mutex> g(mtx); return st; }
 std::string JakaRobot::info() { std::lock_guard<std::mutex> g(mtx); return robot_info; }
+std::string JakaRobot::model_note() { std::lock_guard<std::mutex> g(mtx); return note; }
+void JakaRobot::counters(long& s, long& o, long& r) { s = n_sent; o = n_ok; r = n_rejected; }
 
 std::string JakaRobot::fault() {
     std::lock_guard<std::mutex> g(mtx);
@@ -350,10 +464,12 @@ void JakaRobot::close() {
 
 // ---------------- Controller ----------------
 
-Controller::Controller(const Config& c, Logger l) : cfg(c), log(std::move(l)), lim(c), jlim(c), last_q(c.sim_start), model(c.dh) {
+Controller::Controller(const Config& c, Logger l)
+    : cfg(c), log(std::move(l)), lim(c), jlim(c), last_q(c.sim_start), model(c.model()) {
     if (cfg.sim) robot = std::make_unique<SimRobot>(cfg);
     else robot = std::make_unique<JakaRobot>(cfg, log);
-    Pose p = fk_frames(cfg.sim_start, cfg.dh)[6];
+    Pose p = fk_frames(cfg.sim_start, model)[6];
+    last_tcp = p;
     lim.reset(p.p, p.R);
     jlim.reset(cfg.sim_start);
     thread = std::thread(&Controller::loop, this);
@@ -386,16 +502,34 @@ void Controller::reset() {
     else want_connect = true;
 }
 
+void Controller::action(Action a) {
+    std::lock_guard<std::mutex> g(mtx);
+    if (actions.size() < 8) actions.push_back(a);
+}
+
 void Controller::request_kind(Kind k) {
     if (k == want_kind) return;
     want_kind = k;
     if (ready && !is_estop) want_rearm = true;
 }
 
+void Controller::prefer(Kind k) {
+    std::lock_guard<std::mutex> g(mtx);
+    request_kind(k);
+    if (k == Kind::Cart) lim.on_cmd(Mode::Jog, false, {}, M3{}, now_s());
+    else jlim.on_cmd(false, 0, 0, now_s());
+}
+
 void Controller::on_cmd(Mode mode, bool deadman, V3 p, const M3& R) {
     std::lock_guard<std::mutex> g(mtx);
     request_kind(Kind::Cart);
     if (ready && !is_estop && !busy && kind == Kind::Cart) lim.on_cmd(mode, deadman, p, R, now_s());
+}
+
+void Controller::on_jog(bool deadman, V3 v, V3 w) {
+    std::lock_guard<std::mutex> g(mtx);
+    request_kind(Kind::Cart);
+    if (ready && !is_estop && !busy && kind == Kind::Cart) lim.on_jog(deadman, v, w, now_s());
 }
 
 void Controller::on_joint(bool deadman, int joint, double vel_frac) {
@@ -411,31 +545,67 @@ void Controller::connect_locked(std::unique_lock<std::mutex>& g, bool full) {
     msg = full ? (cfg.sim ? "starting simulation" : "connecting to " + cfg.robot_ip + "...") : "arming servo mode...";
     g.unlock();
     std::string err;
+    bool linked = false;
     try {
         if (full) { robot->close(); robot->connect(); }
+        linked = true;
         robot->arm(k);
     } catch (const std::exception& e) {
         err = e.what();
     }
     g.lock();
     busy = false;
+    if (linked) {  // connected even if arming failed: show the real arm and its state
+        connected = true;
+        model = robot->model();
+        info = robot->info();
+        note = robot->model_note();
+        last_q = robot->joints();
+        last_tcp = robot->tcp();
+    }
     if (!err.empty()) {
-        if (full) { robot->close(); ready = false; }
+        if (!linked) { robot->close(); connected = false; }
+        ready = linked;
         is_estop = true;
-        msg = "E-STOP: " + err + " (hold Y to retry)";
+        msg = "E-STOP: " + err + (linked ? " (fix it, then ENABLE or hold Y)" : " (CONNECT again or hold Y)");
         log(msg);
         return;
     }
     ready = true;
     is_estop = false;
     kind = k;
-    model = robot->model();
-    info = robot->info();
-    Pose p = robot->tcp();
-    last_q = robot->joints();
-    lim.reset(p.p, p.R);
+    lim.reset(last_tcp.p, last_tcp.R);
     jlim.reset(last_q);
     msg = std::string(cfg.sim ? "simulation" : "robot") + " ready - release trigger to start";
+    log(msg);
+}
+
+void Controller::action_locked(std::unique_lock<std::mutex>& g, Action a) {
+    static const char* names[] = {"power on", "power off", "enable", "disable", "clear error", "automatic mode", "manual mode", "disconnect"};
+    const char* name = names[static_cast<int>(a)];
+    if (!connected && a != Action::Enable) { msg = "not connected - CONNECT first"; return; }
+    if (!connected) { want_connect = true; return; }
+    bool stops = a == Action::PowerOff || a == Action::Disable || a == Action::Disconnect;
+    if (stops && !is_estop) estop_locked(std::string(name) + " from window");
+    busy = true;
+    g.unlock();
+    std::string err = robot->command(a);
+    g.lock();
+    busy = false;
+    if (a == Action::Disconnect) {
+        ready = connected = false;
+        is_estop = true;
+        msg = "disconnected - press CONNECT in SETUP";
+        log(msg);
+        return;
+    }
+    if (!err.empty()) { msg = std::string(name) + " failed: " + err; log(msg); return; }
+    if (a == Action::Enable || a == Action::ClearError) {  // re-arm: clears errors, enables, enters servo mode
+        if (is_estop) want_rearm = true;
+        else if (a == Action::ClearError) msg = "error cleared";
+        return;
+    }
+    msg = std::string(name) + " done" + (a == Action::PowerOn ? " - now press ENABLE" : "");
     log(msg);
 }
 
@@ -446,7 +616,13 @@ void Controller::loop() {
     while (running) {
         {
             std::unique_lock<std::mutex> g(mtx);
-            if (want_connect || want_rearm) {
+            if (!actions.empty()) {
+                Action a = actions.front();
+                actions.pop_front();
+                action_locked(g, a);
+                last = now_s();
+                next = std::chrono::steady_clock::now();
+            } else if (want_connect || want_rearm) {
                 bool full = want_connect || !ready;
                 want_connect = want_rearm = false;
                 connect_locked(g, full);
@@ -461,12 +637,16 @@ void Controller::loop() {
                     try {
                         if (kind == Kind::Cart) { lim.tick(t, t - last); robot->send_p({lim.cmd_R, lim.cmd_p}); }
                         else { jlim.tick(t, t - last); robot->send_j(jlim.cmd); }
-                        last_q = robot->joints();
                     } catch (const std::exception& e) {
                         estop_locked(e.what());
                     }
                 }
                 last = t;
+            }
+            if (connected) {  // keep the display live even while stopped
+                last_q = robot->joints();
+                last_tcp = robot->tcp();
+                rstat = robot->status();
             }
         }
         next += period;
@@ -482,17 +662,25 @@ Controller::State Controller::state() {
     s.q = last_q;
     s.model = model;
     s.frames = fk_frames(s.q, model);
-    s.target_q = kind == Kind::Joint ? jlim.cmd : last_q;
-    s.tcp = lim.cmd_p;
-    s.tcpR = lim.cmd_R;
+    s.target_q = kind == Kind::Joint && ready && !is_estop ? jlim.cmd : last_q;
+    bool streaming = ready && !is_estop && kind == Kind::Cart;
+    s.tcp = streaming ? lim.cmd_p : last_tcp.p;
+    s.tcpR = streaming ? lim.cmd_R : last_tcp.R;
+    s.actual_tcp = last_tcp;
     s.kind = kind;
+    s.robot = rstat;
     s.estop = is_estop;
     s.engaged = !is_estop && (kind == Kind::Cart ? lim.engaged : jlim.engaged);
     s.sim = cfg.sim;
     s.ready = ready;
-    s.busy = busy || want_rearm || kind != want_kind;
+    s.connected = connected;
+    s.busy = busy || want_rearm || want_connect || kind != want_kind;
+    s.outside_ws = streaming && lim.outside_workspace();
     s.msg = msg;
     s.info = info;
+    s.model_note = note;
+    s.event = lim.event;
+    robot->counters(s.sent, s.acked, s.rejected);
     return s;
 }
 

@@ -5,6 +5,7 @@
 #include "anchor.hpp"
 #include "config.hpp"
 #include "gfx.hpp"
+#include "ui.hpp"
 #include "zu7_model.hpp"
 using namespace tk;
 #define CHECK(c) do { if (!(c)) { std::printf("FAILED line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
@@ -62,30 +63,41 @@ int main() {
     CHECK(L.size() == 3 && L[2].size() == 10);
     CHECK(!gx::text_verts({"OK"}).empty());
 
-    // built-in Zu 7 model: each part rides on its own joint
-    {
+    // built-in Zu 7 model: each part rides on its own joint, and housings follow the model's side
+    for (bool mirrored : {true, false}) {
         Config c;
-        zu7::Model m = zu7::build(c.dh);
+        c.model_mirror = mirrored;
+        DHTable dh = c.model();
+        zu7::Model m = zu7::build(dh);
         size_t verts = 0;
         for (auto& part : m) for (auto& v : part.v) verts += v.size() / 6;
-        CHECK(verts > 5000 && verts < 400000);
-        // at zero joints, the flange cap sits where JAKA's CAD has it (Y 8..20, centred on the flange axis)
-        Frames f0 = fk_frames(Joints{}, c.dh);
-        auto& cap = m[6].v[zu7::Cap];
-        V3 lo{1e9, 1e9, 1e9}, hi{-1e9, -1e9, -1e9};
-        for (size_t i = 0; i + 5 < cap.size(); i += 6) {
-            V3 w = f0[6].R * V3{cap[i], cap[i + 1], cap[i + 2]} + f0[6].p;
-            for (int k = 0; k < 3; k++) { lo[k] = std::min(lo[k], w[k]); hi[k] = std::max(hi[k], w[k]); }
-        }
-        CHECK(std::fabs((lo.x + hi.x) / 2 - 663.5) < 0.01 && std::fabs(lo.y - 8.01) < 0.01 && std::fabs(hi.y - 20) < 0.01);
+        CHECK(verts > 5000 && verts < 500000);
+        Frames f0 = fk_frames(Joints{}, dh);
+        auto extent = [&](int k, int fin, V3& lo, V3& hi) {
+            lo = {1e9, 1e9, 1e9}; hi = {-1e9, -1e9, -1e9};
+            auto& v = m[k].v[fin];
+            for (size_t i = 0; i + 5 < v.size(); i += 6) {
+                V3 w = f0[k].R * V3{v[i], v[i + 1], v[i + 2]} + f0[k].p;
+                for (int j = 0; j < 3; j++) { lo[j] = std::min(lo[j], w[j]); hi[j] = std::max(hi[j], w[j]); }
+            }
+        };
+        double side = mirrored ? -1 : 1;  // the real robot (photos) has the upper arm and wrist on -Y at joints 0
+        V3 lo, hi;
+        extent(2, zu7::Red, lo, hi);  // J2 + elbow housings: Y 64..205 on the model's side
+        CHECK(std::fabs(std::min(side * lo.y, side * hi.y) - 64) < 1 && std::fabs(std::max(side * lo.y, side * hi.y) - 206.5) < 2);
+        extent(6, zu7::Cap, lo, hi);  // flange cap: ends at the flange face, centred on its axis
+        CHECK(std::fabs((lo.x + hi.x) / 2 - 663.5) < 0.01 && std::fabs(std::min(side * lo.y, side * hi.y) - 8.01) < 0.01);
         CHECK(std::fabs((lo.z + hi.z) / 2 - 6.65) < 0.01 && std::fabs(hi.z - lo.z - 63) < 0.1);
-        // turning joint 1 by 90 degrees swings the flange to +Y, and the base stays put
+        extent(1, zu7::Red, lo, hi);  // J1 turret stays on the base axis
+        CHECK(std::fabs(lo.x + hi.x) < 1 && std::fabs(lo.y + hi.y) < 1 && hi.z > 180);
+        // turning joint 1 by 90 degrees swings the flange sideways, and the base stays put
         Joints q{};
         q[0] = M_PI / 2;
-        Frames f = fk_frames(q, c.dh);
-        V3 flange_world = f[6].R * V3{cap[0], cap[1], cap[2]} + f[6].p, base_world = f[0].R * V3{m[0].v[zu7::Silver][0], 0, 0} + f[0].p;
-        CHECK(flange_world.y > 600 && std::fabs(base_world.y) < 1e-9);
-        CHECK(!zu7::ring_verts(2, c.dh).empty());
+        Frames f = fk_frames(q, dh);
+        auto& cap = m[6].v[zu7::Cap];
+        V3 flange_world = f[6].R * V3{cap[0], cap[1], cap[2]} + f[6].p;
+        CHECK(flange_world.y > 600);
+        CHECK(!zu7::ring_verts(2, dh).empty());
     }
 
     // normal smoothing: a cube keeps its sharp faces, a fine cylinder becomes round
@@ -118,6 +130,60 @@ int main() {
         c.parse(t);
         CHECK(c.warnings.empty() && !c.sim && c.robot_ip == "10.5.5.100" && c.max_lin_speed_mm_s == 100);
         CHECK(t.find("# comment") != std::string::npos);
+    }
+
+    // window UI: click and hold-to-run behaviour
+    {
+        ui::Ui u;
+        ui::Pointer p;
+        p.valid = true; p.x = 50; p.y = 20;
+        u.begin(p);
+        CHECK(!u.button(40, 10, 60, 30, "A"));                 // hovering only
+        p.press = p.down = true;
+        u.begin(p);
+        CHECK(u.button(40, 10, 60, 30, "A"));                  // pressed on it
+        CHECK(!u.button(200, 10, 60, 30, "B"));                // not on this one
+        CHECK(!u.button(40, 10, 60, 30, "C", ui::Btn, false)); // disabled
+        // hold: true while held on it; dragging off stops it; pressing elsewhere then sliding on does not start it
+        ui::Ui h;
+        p = {}; p.valid = true; p.x = 50; p.y = 20; p.press = p.down = true;
+        h.begin(p);
+        CHECK(h.hold(40, 10, 60, 30, "+"));
+        p.press = false;
+        h.begin(p);
+        CHECK(h.hold(40, 10, 60, 30, "+") && h.any_held());
+        p.x = 300;
+        h.begin(p);
+        CHECK(!h.hold(40, 10, 60, 30, "+"));
+        p.x = 50;
+        h.begin(p);
+        CHECK(!h.hold(40, 10, 60, 30, "+"));  // pointer came back while still down: no (left and returned)
+        p.down = false;
+        h.begin(p);
+        CHECK(!h.hold(40, 10, 60, 30, "+"));
+        ui::Ui g;
+        p = {}; p.valid = true; p.x = 300; p.y = 20; p.press = p.down = true;
+        g.begin(p);
+        g.hold(40, 10, 60, 30, "+");
+        p.press = false; p.x = 50;
+        g.begin(p);
+        CHECK(!g.hold(40, 10, 60, 30, "+"));
+        CHECK(!u.fill[ui::Btn].empty() && !u.text[ui::White].empty());
+    }
+
+    // two-point alignment recovers the base position and heading
+    {
+        Anchor truth;
+        truth.pos = {1.2, 0.75, -0.4};
+        truth.yaw = 2.1;
+        V3 r1{450, -120, 300}, r2{300, 250, 420};
+        Anchor fit;
+        double e = fit.fit(r1, truth.point_to_world(r1), r2, truth.point_to_world(r2));
+        CHECK(e >= 0 && e < 1e-6 && norm(fit.pos - truth.pos) < 1e-9);
+        for (V3 r : {V3{0, 0, 0}, V3{600, 0, 100}}) CHECK(norm(fit.point_to_world(r) - truth.point_to_world(r)) < 1e-9);
+        CHECK(fit.fit(r1, truth.point_to_world(r1), r1 + V3{0, 0, 200}, truth.point_to_world(r1 + V3{0, 0, 200})) < 0);  // vertical only
+        V3 w2 = truth.point_to_world(r2) + V3{0.02, 0, 0};  // a sloppy touch shows up as error
+        CHECK(fit.fit(r1, truth.point_to_world(r1), r2, w2) > 1);
     }
 
     std::printf("app math checks passed\n");

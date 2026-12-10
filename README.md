@@ -35,7 +35,7 @@ It starts in **simulation**: nothing is sent to a robot until you switch to REAL
 | Right | A | Place the robot base at the controller (point it along robot +X). Remembered. |
 | Left | **X** | **E-STOP** |
 | Left | Y (hold 2 s) | Reset after an E-STOP, or retry connecting |
-| Left | **Menu (≡)** | Setup panel: simulation / real robot, robot IP, speed |
+| Left | **Menu (≡)** | Open / close the **control window** (Setup, Jog, Monitor, Align, Settings) |
 
 **MIRROR**: hold the trigger and the robot copies your hand's movement from that moment, like a clutch. Release,
 move your hand back, hold again.
@@ -50,7 +50,44 @@ shows `[J3 -91.3]`), hold the **trigger** and push the thumbstick **up/down** to
 you push, up to `joint_speed_deg_s` (30°/s by default). It stops 2° short of each joint limit.
 
 Colours: the light ring at the wrist and the HUD text are blue = ready, green = moving, amber = switching mode,
-red = E-STOP. Status text floats above your left controller.
+red = E-STOP. A short status line floats above your left controller.
+
+### The control window
+
+Press **Menu (≡)** and a window opens in front of you (like the JAKA Weld app's tabs). Point with the right
+controller (a blue laser) and press the **trigger** to click. Squeeze the **grip** on the title bar to drag the window
+somewhere else; press Menu again or the red **X** to close it. While the window is open the hand modes are paused;
+the robot moves only from the Jog buttons.
+
+| Tab | What's on it |
+|---|---|
+| **SETUP** | Robot IP keypad, SIMULATION / REAL ROBOT, CONNECT / DISCONNECT, POWER ON / OFF, ENABLE / DISABLE, CLEAR ERR, MANUAL / AUTO MODE |
+| **JOG** | JOINTS (J1–J6 −/+), BASE X Y Z, or BASE ROTATE. **Hold** a button to move, release to stop (sliding off the button also stops). SPEED −/+ in percent |
+| **MONITOR** | Connected / powered / enabled / servo / moving / in position / e-stop / protective stop / drag / soft-limit lights, mode, tool and user frame, error code, servo commands sent / accepted / rejected, follow error, joints and TCP |
+| **ALIGN** | Lines the virtual arm up with the real one (below) |
+| **SETTINGS** | Speeds, mirror scale, tool ID, servo smoothing, passthrough, stick overlay, arm model side. SAVE + RECONNECT writes config.txt |
+
+### Lining the virtual arm up with the real one (ALIGN tab)
+
+1. Connect to the robot. Open the window, ALIGN tab. A yellow dot sits 2 cm in front of the right controller.
+2. Touch the yellow dot to the centre of the robot's tool flange and press **A** (no need to point at the window,
+   so your hand stays put).
+3. Jog the robot at least 15 cm sideways (JOG tab, BASE X Y Z), come back to the ALIGN tab, touch the flange again, press **A**.
+4. The app works out where the robot base is and which way it faces, and shows the fit error in mm. It is saved.
+
+Quick alternative: close the window, hold the right controller at the robot base pointing along the arm with
+joint 1 at 0°, and press **A**.
+
+### If the robot doesn't follow
+
+Open **MONITOR** while you hold the trigger:
+- **SERVO SENT** rises but **OK** doesn't, or **REJ** rises → the controller refuses servo commands. The error line
+  says why (for example a permission / control source problem: another device holds control).
+- **MODE MANUAL** → switch to **AUTO MODE** on the Setup tab (servo motion needs automatic mode).
+- **USER** is not 0 and the model note says the check is undecided → the app refuses hand (Cartesian) motion so the
+  arm can't go somewhere unexpected; Jog JOINTS still works. Set the user frame to 0 in the JAKA App.
+- A workspace note → the robot is parked outside the `ws_min`/`ws_max` box. The app now lets it move back toward
+  the box from wherever it is, but never further out.
 
 ## 4. Connect to the arm over Wi-Fi
 
@@ -77,14 +114,17 @@ address the JAKA App connects to on that network.
 
 1. Close every other program that controls the robot over TCP/IP, **including the JAKA Weld app**. Only one client
    can hold port 10001; a second one takes over from the first. The JAKA App can stay open.
-2. Press **Menu (≡)** on the left controller. Use the left thumbstick: up/down picks a row, left/right changes it.
-   - **ROBOT**: REAL ROBOT
-   - **IP PART 1–4**: the robot's address, for example 10 . 5 . 5 . 100
-   - **MAX SPEED**: 100 mm/s or less for the first tests
-   - **APPLY + CONNECT**: push right. Settings are saved to config.txt.
-3. The HUD says `connecting to ...`, then `robot ready`. On connect the app powers on and enables the robot, reads
-   its kinematic model (`get_dh_param`), sets the network watchdog, sets the servo smoothing filter and enters servo
-   mode at the robot's current pose. Nothing moves until you hold the trigger.
+2. Press **Menu (≡)**. On the **SETUP** tab type the robot's address on the keypad (for example 10.5.5.100),
+   choose **REAL ROBOT**, press **CONNECT**. Set a low speed on the **SETTINGS** tab for the first tests.
+3. The status says `connecting to ...`, then `robot ready`. On connect the app powers on and enables the robot,
+   reads its kinematic model (`get_dh_param`) and tool offset, checks which way round the arm model is (below), sets
+   the network watchdog and the servo smoothing filter, and enters servo mode at the robot's current pose. The
+   virtual arm takes the robot's real joint angles. Nothing moves until you hold the trigger or a Jog button.
+
+**Model check.** JAKA's controller reports its kinematic model in a form that, drawn directly, puts the arm on the
+opposite side to the real Zu 7 (the photos show the upper arm and the wrist on the other side). On connect the app
+computes the flange position both ways and compares it with the TCP the robot reports; MONITOR shows
+`MODEL CHECK OK: MIRRORED` (the usual result) or `... REPORTED`. If it can't decide, it uses the **ARM MODEL** setting.
 
 | HUD message | What to do |
 |---|---|
@@ -116,7 +156,7 @@ Restart the app and the CAD meshes replace the built-in shapes. If the headset s
 ## 6. Settings file
 
 On first start the app writes `config.txt` to the headset at
-`/sdcard/Android/data/com.questjaka.teleop/files/config.txt`. The setup panel covers the common settings. For the
+`/sdcard/Android/data/com.questjaka.teleop/files/config.txt`. The window's SETTINGS tab covers the common settings. For the
 rest, edit the file on a PC and push it back (or use SideQuest's file browser):
 
 ```
@@ -124,15 +164,16 @@ adb pull /sdcard/Android/data/com.questjaka.teleop/files/config.txt
 adb push config.txt /sdcard/Android/data/com.questjaka.teleop/files/config.txt
 ```
 
-Useful ones: `ws_min` / `ws_max` (workspace box), `max_lin_speed_mm_s`, `joint_speed_deg_s`, `tool_id` (select a
-calibrated tool frame on connect), `servo_filter`, `watchdog_ms`. Bad lines are ignored, keep their default, and show
+Useful ones: `ws_min` / `ws_max` (workspace box), `max_lin_speed_mm_s`, `joint_speed_deg_s`, `jog_lin_speed_mm_s`, `jog_rot_speed_deg_s`,
+`model_mirror`, `tool_id` (select a calibrated tool frame on connect), `servo_filter`, `watchdog_ms`. Bad lines are ignored, keep their default, and show
 as "CONFIG: N ERRORS" in the headset.
 
 ## 7. What happens when things go wrong
 
 | Event | Result |
 |---|---|
-| Trigger released / controller loses tracking / menu or setup panel open | Robot holds; trigger must be pressed again |
+| Trigger released / controller loses tracking / window opened | Robot holds; trigger must be pressed again |
+| Jog button released, or the laser slides off it | Robot holds |
 | App paused, crashed or headset taken off | No commands for `timeout_s` → robot holds |
 | Robot status stops arriving (Wi-Fi) | E-STOP: the app takes the robot out of servo mode |
 | Controller rejects a command, robot e-stop or protective stop | E-STOP, reason shown |

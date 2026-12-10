@@ -15,6 +15,10 @@ inline std::string cmd(const char* name, const std::string& fields = "") {
 inline std::string power_on() { return cmd("power_on"); }
 inline std::string enable_robot() { return cmd("enable_robot"); }
 inline std::string clear_error() { return cmd("clear_error"); }
+inline std::string power_off() { return cmd("power_off"); }
+inline std::string disable_robot() { return cmd("disable_robot"); }
+inline std::string set_auto_mode(bool automatic) { return cmd("set_auto_manual_mode", automatic ? "\"mode\":1" : "\"mode\":0"); }
+inline std::string get_curr_tool_offset() { return cmd("get_curr_tool_offset"); }  // reply: tool_offset [x y z rx ry rz]
 inline std::string get_version() { return cmd("get_version"); }
 inline std::string get_dh_param() { return cmd("get_dh_param"); }
 inline std::string servo_move(bool on) { return cmd("servo_move", on ? "\"relFlag\":1" : "\"relFlag\":0"); }
@@ -65,6 +69,16 @@ constexpr const char* kStatusTcp = "actual_position";           // x y z mm, rx 
 constexpr const char* kStatusEstop = "emergency_stop";
 constexpr const char* kStatusProtective = "protective_stop";
 constexpr const char* kStatusErrMsg = "errmsg";
+constexpr const char* kStatusErrCode = "errcode";       // hex string, "0x0" = no error
+constexpr const char* kStatusPowered = "powered_on";    // 0/1
+constexpr const char* kStatusEnabled = "enabled";       // true/false
+constexpr const char* kStatusInpos = "inpos";
+constexpr const char* kStatusDrag = "drag_status";
+constexpr const char* kStatusTaskMode = "task_mode";    // 1 manual, 2 automatic, 4 drag
+constexpr const char* kStatusToolId = "current_tool_id";
+constexpr const char* kStatusUserId = "current_user_id";
+constexpr const char* kStatusSoftLimit = "on_soft_limit";
+constexpr const char* kToolOffset = "tool_offset";
 
 // errorCode meanings (3.4.2).
 inline const char* describe_error(const std::string& code) {
