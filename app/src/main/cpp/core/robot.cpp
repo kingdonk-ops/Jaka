@@ -107,7 +107,9 @@ bool parse_dh_param(const std::string& reply, DHTable& out) {
     double u = rad ? 1.0 : kDeg;
     DHTable dh;
     for (int i = 0; i < 6; i++) {
-        dh[i] = {v[i] * u, v[6 + i], v[12 + i], v[18 + i] * u};
+        // The 4th row (joint_homeoff) is the encoder zero calibration, already inside the joint angles the robot
+        // reports: measured on a real Zu 7, FK without it matches get_tcp_pos to 0.00 mm, with it it is 11 mm off.
+        dh[i] = {v[i] * u, v[6 + i], v[12 + i], 0.0};
         if (!std::isfinite(dh[i].a) || !std::isfinite(dh[i].d) || std::fabs(dh[i].a) > 3000 || std::fabs(dh[i].d) > 3000) return false;
     }
     double reach = 0;
@@ -204,19 +206,28 @@ JakaRobot::~JakaRobot() { close(); }
 
 void JakaRobot::send_raw(const std::string& json) {
     std::lock_guard<std::mutex> g(send_mtx);
+    // The controller parses each packet it reads as ONE command (measured: three commands sent together get a single
+    // "function call failed"). So commands never go out back to back.
+    double wait = last_send + cfg.send_gap_ms / 1000.0 - now_s();
+    if (wait > 0) std::this_thread::sleep_for(std::chrono::duration<double>(wait));
     size_t off = 0;
     while (off < json.size()) {
         ssize_t n = ::send(cmd_fd, json.data() + off, json.size() - off, MSG_NOSIGNAL);
         if (n <= 0) throw std::runtime_error("send to robot failed (network?)");
         off += static_cast<size_t>(n);
     }
+    last_send = now_s();
 }
 
 std::string JakaRobot::request(const std::string& json, const char* name, double timeout_s, bool must_succeed) {
+    // let replies to the servo stream arrive first, so an unnamed error reply can only belong to this request
+    double quiet = last_servo + 0.08 - now_s();
+    if (quiet > 0) std::this_thread::sleep_for(std::chrono::duration<double>(quiet));
     {
         std::lock_guard<std::mutex> g(mtx);
         waiting_for = name;
         reply.clear();
+        request_sent = now_s();
     }
     send_raw(json);
     std::unique_lock<std::mutex> lk(mtx);
@@ -250,9 +261,21 @@ void JakaRobot::cmd_reader() {
             std::string name = json_string(obj, "cmdName"), code = json_string(obj, jaka::kErrorCode);
             bool streaming = name == "servo_p" || name == "servo_j";
             bool poll = name == "get_joint_pos" || name == "get_tcp_pos" || name == "get_robot_state";
-            if (poll && code == "0") { on_poll_reply(name, obj); continue; }
+            if (poll && code == "0") on_poll_reply(name, obj);  // also falls through: request() may be waiting for it
             if (streaming) (code == "0" ? n_ok : n_rejected)++;
             std::lock_guard<std::mutex> g(mtx);
+            if (name.empty() && !code.empty() && code != "0") {
+                // Error replies carry no cmdName. With a request pending it is that request's answer (this firmware
+                // does not have the command); otherwise it is stream packets that ran together: count, carry on.
+                if (!waiting_for.empty() && now_s() >= request_sent) {
+                    reply = obj;
+                    waiting_for.clear();
+                    cv.notify_all();
+                } else {
+                    n_dropped++;
+                }
+                continue;
+            }
             if (!waiting_for.empty() && name == waiting_for) {
                 reply = obj;
                 waiting_for.clear();
@@ -260,7 +283,7 @@ void JakaRobot::cmd_reader() {
             } else if (streaming && !code.empty() && code != "0") {
                 fault_msg = name + " rejected: " + jaka::describe_error(code) + " " + json_string(obj, jaka::kErrorMsg);
             }
-            if (!streaming || code != "0") log("robot: " + obj);
+            if ((!streaming && !poll) || code != "0") log("robot: " + obj);
         }
     }
 }
@@ -304,7 +327,7 @@ void JakaRobot::status_reader() {
                 status_tcp.R = rpy_to_R(x[3] * u, x[4] * u, x[5] * u);
                 tcp_time = now;
             }
-            if (q_time > 0 && tcp_time > 0) { s.valid = true; have_status = true; status_time = std::min(q_time, tcp_time); }
+            if (q_time > 0) { s.valid = true; have_status = true; status_time = q_time; }
             if (s.estop) fault_msg = "robot emergency stop is pressed";
             else if (s.protective) fault_msg = "robot protective stop (collision?) - fix it, then hold Y or ENABLE";
         }
@@ -324,8 +347,10 @@ void JakaRobot::on_poll_reply(const std::string& name, const std::string& obj) {
         status_tcp.R = rpy_to_R(v[3] * u, v[4] * u, v[5] * u);
         tcp_time = now;
     } else if (name == "get_robot_state") {
-        if (json_number(obj, "enable", f)) st.enabled = f != 0;
-        if (json_number(obj, "power", f)) st.powered = f != 0;
+        // V3 firmware: true / 1. 1.7 firmware: "robot_enabled" / "powered_on" (and "robot_disabled" / "powered_off")
+        std::string en = json_string(obj, "enable"), pw = json_string(obj, "power");
+        if (!en.empty()) st.enabled = en == "true" || en == "1" || en == "robot_enabled";
+        if (!pw.empty()) st.powered = pw == "true" || pw == "1" || pw == "powered_on";
         if (now - push_time > 1.0 && json_number(obj, "errcode", f)) {  // the push carries the richer error text
             char b[24];
             std::snprintf(b, sizeof b, "0x%X", static_cast<unsigned>(f));
@@ -333,24 +358,39 @@ void JakaRobot::on_poll_reply(const std::string& name, const std::string& obj) {
             st.errmsg = json_string(obj, "msg");
         }
     }
-    if (q_time > 0 && tcp_time > 0) {
+    if (q_time > 0) {  // alive = joints keep arriving; the TCP is only for display and the model check
         st.valid = true;
         have_status = true;
-        status_time = std::min(q_time, tcp_time);
+        status_time = q_time;
     }
 }
 
+// Asks over port 10001 only for what the port-10000 push is not delivering, one question per turn, and never
+// while a request is waiting for its answer.
 void JakaRobot::poller() {
     int k = 0;
+    double last_state = -1e9;
     while (running) {
-        try {
-            send_raw(jaka::get_joint_pos());
-            send_raw(jaka::get_tcp_pos());
-            if (k++ % 8 == 0) send_raw(jaka::get_robot_state());
-        } catch (const std::exception& e) {
+        std::string q;
+        {
             std::lock_guard<std::mutex> g(mtx);
-            if (running) fault_msg = "lost connection to robot (network?)";
-            return;
+            double now = now_s();
+            if (waiting_for.empty()) {
+                bool need_q = now - q_time > 0.15, need_tcp = now - tcp_time > 0.3;
+                if (now - push_time > 1.0 && now - last_state > 1.0) { q = jaka::get_robot_state(); last_state = now; }
+                else if (need_q && (!need_tcp || k % 2 == 0)) q = jaka::get_joint_pos();
+                else if (need_tcp) q = jaka::get_tcp_pos();
+                k++;
+            }
+        }
+        if (!q.empty()) {
+            try {
+                send_raw(q);
+            } catch (const std::exception&) {
+                std::lock_guard<std::mutex> g(mtx);
+                if (running) fault_msg = "lost connection to robot (network?)";
+                return;
+            }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(cfg.poll_ms));
     }
@@ -378,7 +418,15 @@ void JakaRobot::choose_model(const DHTable& reported, bool have_reported) {
     DHTable pick = cfg.model_mirror ? b : a;
     if (!t.empty() && json_number_array(t, jaka::kToolOffset, o, 6)) {
         Pose tool{rpy_to_R(o[3] * kDeg, o[4] * kDeg, o[5] * kDeg), {o[0], o[1], o[2]}};
-        ModelCheck c = check_model(a, b, joints(), tool, tcp());
+        Joints qn = joints();
+        Pose pn = tcp();
+        double v[6];
+        std::string rq = request(jaka::get_joint_pos(), "get_joint_pos", 2, false), rt = request(jaka::get_tcp_pos(), "get_tcp_pos", 2, false);
+        if (!rq.empty() && !rt.empty() && json_number_array(rq, "joint_pos", v, 6)) {
+            for (int i = 0; i < 6; i++) qn[i] = v[i] * kDeg;
+            if (json_number_array(rt, "tcp_pos", v, 6)) pn = {rpy_to_R(v[3] * kDeg, v[4] * kDeg, v[5] * kDeg), {v[0], v[1], v[2]}};
+        }
+        ModelCheck c = check_model(a, b, qn, tool, pn);
         std::string errs = " (errors " + fmt1(c.err_a) + " / " + fmt1(c.err_b) + ")";
         if (c.pick == 0) { pick = a; m = "MODEL CHECK OK: ROBOT'S DH AS REPORTED" + errs; }
         else if (c.pick == 1) { pick = b; m = "MODEL CHECK OK: MIRRORED DH" + errs; }
@@ -492,7 +540,8 @@ void JakaRobot::send_j(const Joints& q) {
     double u = cfg.angles_in_deg ? 1.0 / kDeg : 1.0;
     double v[6];
     for (int i = 0; i < 6; i++) v[i] = q[i] * u;
-    send_raw(jaka::servo_j(v));
+    send_raw(jaka::servo_j(v, std::max(1, static_cast<int>(std::lround(125.0 / cfg.rate_hz)))));
+    last_servo = now_s();
     n_sent++;
 }
 
@@ -503,6 +552,7 @@ RobotStatus JakaRobot::status() {
     std::lock_guard<std::mutex> g(mtx);
     RobotStatus s = st;
     s.push_age = push_time > 0 ? now_s() - push_time : -1;
+    s.dropped = n_dropped;
     return s;
 }
 std::string JakaRobot::info() { std::lock_guard<std::mutex> g(mtx); return robot_info; }

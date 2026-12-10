@@ -58,10 +58,11 @@ inline std::string servo_p(const double v[6]) {
     return cmd("servo_p", b);
 }
 // Absolute joint servo target (8.3): degrees. The controller rejects steps above 180 deg/s.
-inline std::string servo_j(const double q[6]) {
+// stepNum: the robot spreads the move over stepNum x 8 ms, so it matches how often we send.
+inline std::string servo_j(const double q[6], int step_num = 1) {
     char b[256];
-    std::snprintf(b, sizeof b, "\"jointPosition\":[%.6f,%.6f,%.6f,%.6f,%.6f,%.6f],\"relFlag\":0,\"stepNum\":1",
-                  q[0], q[1], q[2], q[3], q[4], q[5]);
+    std::snprintf(b, sizeof b, "\"jointPosition\":[%.6f,%.6f,%.6f,%.6f,%.6f,%.6f],\"relFlag\":0,\"stepNum\":%d",
+                  q[0], q[1], q[2], q[3], q[4], q[5], step_num);
     return cmd("servo_j", b);
 }
 

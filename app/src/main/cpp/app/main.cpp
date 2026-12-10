@@ -737,8 +737,8 @@ void tab_monitor(App& a) {
     row("Tool / user", std::to_string(r.tool_id) + " / " + std::to_string(r.user_id), r.user_id > 0 ? ui::Amber : ui::White);
     bool err = !(r.errcode.empty() || r.errcode == "0x0");
     row("Error", (r.errcode.empty() ? std::string("—") : r.errcode) + (r.errmsg.empty() ? "" : "  " + r.errmsg), err ? ui::Danger : ui::White);
-    row("Servo", std::to_string(st.sent) + " sent   " + std::to_string(st.acked) + " ok   " + std::to_string(st.rejected) + " rejected",
-        st.rejected ? ui::Amber : ui::White);
+    row("Servo", std::to_string(st.sent) + " sent   " + std::to_string(st.acked) + " ok   " + std::to_string(st.rejected) + " rejected   " + std::to_string(r.dropped) + " dropped",
+        st.rejected || r.dropped > st.sent / 20 + 5 ? ui::Amber : ui::White);
     bool cart = st.ready && !st.estop && st.kind == Kind::Cart;
     double lag = cart ? tk::norm(st.frames[6].p - fk_frames(st.target_q, st.model)[6].p) : 0;
     row("Follow error", cart ? f1(lag) + " mm" : "—", lag > 20 ? ui::Amber : ui::White);
@@ -841,7 +841,7 @@ void tab_settings(App& a) {
     e.passthrough = u.toggle(x + 16, kTop + 84, w - 32, "Passthrough", e.passthrough);
     e.show_skeleton = u.toggle(x + 16, kTop + 128, w - 32, "Stick arm overlay", e.show_skeleton);
     u.label(x + 16, kTop + 180, "Arm model", ui::Grey, ui::Ui::kSmall);
-    e.model_mirror = u.segmented(x + 14, kTop + 200, w - 28, 38, {"Real robot side", "As reported"}, e.model_mirror ? 0 : 1) == 0;
+    e.model_mirror = u.segmented(x + 14, kTop + 200, w - 28, 38, {"As reported", "Mirrored"}, e.model_mirror ? 1 : 0) == 1;
     u.para(x + 16, kTop + 248, w - 32, "Passthrough applies after an app restart.", ui::Grey, ui::Ui::kSmall, 2);
     float y = kTop + 302;
     if (u.button(kPad, y, 250, 46, "Save and reconnect", ui::Ok)) {
@@ -856,7 +856,7 @@ void tab_settings(App& a) {
         t = set_config_value(t, "servo_filter", e.servo_filter ? "1" : "0");
         t = set_config_value(t, "passthrough", e.passthrough ? "1" : "0");
         t = set_config_value(t, "show_skeleton", e.show_skeleton ? "1" : "0");
-        t = set_config_value(t, "model_mirror", e.model_mirror ? "1" : "0");
+        t = set_config_value(t, "mirror_model", e.model_mirror ? "1" : "0");
         apply_config(a, t);
         a.edit = a.cfg;
         log_line("settings saved");

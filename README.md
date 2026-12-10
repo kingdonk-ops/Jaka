@@ -133,10 +133,16 @@ address the JAKA App connects to on that network.
    the network watchdog and the servo smoothing filter, and enters servo mode at the robot's current pose. The
    virtual arm takes the robot's real joint angles. Nothing moves until you hold the trigger or a Jog button.
 
-**Model check.** JAKA's controller reports its kinematic model in a form that, drawn directly, puts the arm on the
-opposite side to the real Zu 7 (the photos show the upper arm and the wrist on the other side). On connect the app
-computes the flange position both ways and compares it with the TCP the robot reports; MONITOR shows
-`MODEL CHECK OK: MIRRORED` (the usual result) or `... REPORTED`. If it can't decide, it uses the **ARM MODEL** setting.
+**Model check.** On connect the app computes the flange position from the robot's own kinematic model
+(`get_dh_param`) and compares it with the position the robot reports. Measured on a real Zu 7 (firmware 1.7.1): the
+model exactly as reported matches to 0.00 mm, so MONITOR normally shows `MODEL CHECK OK: ROBOT'S DH AS REPORTED`. The
+fourth row of `get_dh_param` (home offsets) is not added to the joint angles; the robot has already applied it.
+
+**One command per packet.** The controller treats everything that arrives in one network packet as a single command:
+two commands sent together get one "function call failed". The app therefore never sends two commands closer than
+`send_gap_ms` (5 ms), and asks questions one at a time. MONITOR's "dropped" counter shows packets that still ran
+together on the way; a few are harmless. If it climbs quickly, lower `rate_hz` (the app raises `stepNum` to match).
+`tools/jaka_diag.cmd` (Windows, double-click) or `tools/jaka_diag.py` checks all of this from a PC, read-only.
 
 | HUD message | What to do |
 |---|---|
@@ -178,7 +184,7 @@ adb push config.txt /sdcard/Android/data/com.questjaka.teleop/files/config.txt
 ```
 
 Useful ones: `ws_min` / `ws_max` (workspace box), `joint_min` / `joint_max` / `joint_margin_deg`, `ik_joint_speed_deg_s`, `poll_ms`, `max_lin_speed_mm_s`, `joint_speed_deg_s`, `jog_lin_speed_mm_s`, `jog_rot_speed_deg_s`,
-`model_mirror`, `tool_id` (select a calibrated tool frame on connect), `servo_filter`, `watchdog_ms`. Bad lines are ignored, keep their default, and show
+`mirror_model`, `send_gap_ms`, `rate_hz`, `tool_id` (select a calibrated tool frame on connect), `servo_filter`, `watchdog_ms`. Bad lines are ignored, keep their default, and show
 as "CONFIG: N ERRORS" in the headset.
 
 ## 7. What happens when things go wrong

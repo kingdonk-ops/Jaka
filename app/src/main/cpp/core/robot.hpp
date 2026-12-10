@@ -41,6 +41,7 @@ struct RobotStatus {
          soft_limit = false;
     int task_mode = -1, tool_id = -1, user_id = -1;
     std::string errcode, errmsg;
+    long dropped = 0;      // replies the controller could not match to a command (packets that ran together)
     double push_age = -1;  // seconds since the last port-10000 status packet; -1 = none received
     int push_ms = -1;      // the controller's port-10000 cycle, if it told us
 };
@@ -131,7 +132,9 @@ private:
     RobotStatus st;
     bool have_status = false;
     DHTable dh;
-    std::atomic<long> n_sent{0}, n_ok{0}, n_rejected{0};
+    std::atomic<long> n_sent{0}, n_ok{0}, n_rejected{0}, n_dropped{0};
+    std::atomic<double> last_send{-1e9}, last_servo{-1e9};
+    double request_sent = 0;  // when the pending request() went out
 };
 
 class Controller {

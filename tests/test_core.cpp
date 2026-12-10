@@ -13,6 +13,7 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include <set>
 #include <vector>
 
 #include "jaka_protocol.hpp"
@@ -35,8 +36,10 @@ struct FakeJaka {
     std::atomic<bool> run{true}, push_status{true}, fail_servo{false}, answer_poll{true}, push_tcp{true};
     std::mutex m;
     std::vector<std::string> cmds;  // every cmdName received, in order
+    std::set<std::string> unsupported{"set_auto_manual_mode", "get_curr_tool_id"};
+    std::atomic<int> merged{0};
     std::string last_servo, last_servo_j;
-    double q_deg[6] = {14.8, 87, -91.3, 94.3, -90, 104.8};
+    double q_deg[6] = {-14.8, 87, -91.3, 94.3, 90, 104.8};
     std::string tool = "[0.0, 0.0, 0.0, 0.0, 0.0, 0.0]";
     int user_id = 0;
     double tcp[6] = {450, 0, 350, 180, 0, 0};  // mm, deg (updated from the model in main)
@@ -68,7 +71,17 @@ struct FakeJaka {
                 char tmp[4096];
                 ssize_t n;
                 while ((n = recv(fd, tmp, sizeof tmp, 0)) > 0) {
-                    buf.append(tmp, n);
+                    // like the real controller (firmware 1.7.1): whatever one read returns is parsed as ONE command
+                    buf.assign(tmp, n);
+                    int objs = 0;
+                    for (std::string probe = buf, o; pop_json_object(probe, o);) objs++;
+                    std::string nm = objs == 1 ? json_string(buf, "cmdName") : "";
+                    if (objs != 1 || unsupported.count(nm)) {
+                        merged += objs > 1;
+                        const char* e = "{\"errorCode\": \"1\", \"errorMsg\": \"Exception: function call failed\"}";
+                        send(fd, e, std::strlen(e), MSG_NOSIGNAL);
+                        continue;
+                    }
                     while (pop_json_object(buf, obj)) {
                         std::string name = json_string(obj, "cmdName");
                         bool bad = (name == "servo_p" || name == "servo_j") && fail_servo;
@@ -94,12 +107,12 @@ struct FakeJaka {
                             std::snprintf(pb, sizeof pb, ",\"tcp_pos\":[%f,%f,%f,%f,%f,%f]", tcp[0], tcp[1], tcp[2], tcp[3], tcp[4], tcp[5]);
                             extra = pb;
                         }
-                        if (name == "get_robot_state") extra = ",\"enable\":true,\"power\":1,\"errcode\":0,\"msg\":\"\"";
+                        if (name == "get_robot_state") extra = ",\"enable\": \"robot_enabled\", \"power\": \"powered_on\"";
                         if (name == "get_port10000_delay_ms") extra = ",\"port10000_delay_ms\":2000";
                         if (name == "get_version") extra = ",\"robot_name\":\"JAKA Zu 7\",\"version\":\"2.1.4\"";
                         if (name == "get_dh_param")  // integer errorCode, as some controllers send it
                             extra = ",\"dh_param\": [[0.0, 90.0, 0.0, 0.0, 90.0, -90.0], [0.0, 0.0, 360.0, 303.5, 0.0, 0.0],"
-                                    " [120.15, 0.0, 0.0, -115.01, 113.5, 107.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]]";
+                                    " [120.15, 0.0, 0.0, -115.01, 113.5, 107.0], [0.7546, 0.4083, 0.339, 0.364, -0.4044, 1.0143]]";  // real home offsets
                         std::string r = "{\"cmdName\":\"" + name + "\",\"errorCode\":" + (bad ? "\"9\"" : "0") +
                                         ",\"errorMsg\":\"" + (bad ? "protective stop" : "") + "\"" + extra + "}";
                         send(fd, r.data(), r.size(), MSG_NOSIGNAL);
@@ -157,19 +170,19 @@ int main() {
         Frames z = fk_frames(Joints{}, cfg.dh);
         CHECK(norm(z[1].p - V3{0, 0, 120.15}) < 1e-9 && norm(z[4].p - V3{663.5, 115.01, 120.15}) < 1e-9);
         CHECK(norm(z[6].p - V3{663.5, 8.01, 6.65}) < 1e-9 && z[6].R.col(2).y < -0.999);  // flange points -Y
-        Frames m = fk_frames(Joints{}, cfg.model());
-        CHECK(cfg.model_mirror && norm(m[4].p - V3{663.5, -115.01, 120.15}) < 1e-9 && norm(m[6].p - V3{663.5, -8.01, 6.65}) < 1e-9);
+        Frames m = fk_frames(Joints{}, mirror_dh(cfg.dh));
+        CHECK(!cfg.model_mirror && norm(m[4].p - V3{663.5, -115.01, 120.15}) < 1e-9 && norm(m[6].p - V3{663.5, -8.01, 6.65}) < 1e-9);
         // mirrored chain = the reported one reflected in the XZ plane, with joints 1 and 5 turning the other way
         Joints q{0.3, 1.1, -0.7, 0.4, 0.9, -1.2}, qm{-0.3, 1.1, -0.7, 0.4, -0.9, -1.2};
-        Frames fa = fk_frames(q, cfg.dh), fb = fk_frames(qm, cfg.model());
+        Frames fa = fk_frames(q, cfg.dh), fb = fk_frames(qm, mirror_dh(cfg.dh));
         for (int k = 1; k < 7; k++) CHECK(norm(fb[k].p - V3{fa[k].p.x, -fa[k].p.y, fa[k].p.z}) < 1e-6);
         // model check: picks whichever model reproduces the robot's TCP with the tool offset
         Pose tool{rpy_to_R(0, 0, 30 * kDeg), {0, 0, 130}};
-        Pose tcp_b = fk_frames(q, cfg.model())[6] * tool;
-        ModelCheck mc = check_model(cfg.dh, cfg.model(), q, tool, tcp_b);
+        Pose tcp_b = fk_frames(q, mirror_dh(cfg.dh))[6] * tool;
+        ModelCheck mc = check_model(cfg.dh, mirror_dh(cfg.dh), q, tool, tcp_b);
         CHECK(mc.pick == 1 && mc.err_b < 1e-6 && mc.err_a > 20);
-        CHECK(check_model(cfg.dh, cfg.model(), q, tool, fk_frames(q, cfg.dh)[6] * tool).pick == 0);
-        CHECK(check_model(cfg.dh, cfg.model(), q, Pose{}, tcp_b).pick == -1);  // wrong tool offset: undecided
+        CHECK(check_model(cfg.dh, mirror_dh(cfg.dh), q, tool, fk_frames(q, cfg.dh)[6] * tool).pick == 0);
+        CHECK(check_model(cfg.dh, mirror_dh(cfg.dh), q, Pose{}, tcp_b).pick == -1);  // wrong tool offset: undecided
         DHTable d;
         CHECK(parse_dh_param("{\"dh_param\": [[0.0, 90.0, 0.0, 0.0, 90.0, -90.0],[0,0,360,303.5,0,0],[120.15,0,0,-115.01,113.5,107],[0,0,0,0,0,0]]}", d));
         for (int i = 0; i < 6; i++) CHECK(std::fabs(d[i].alpha - cfg.dh[i].alpha) < 1e-9 && d[i].a == cfg.dh[i].a && d[i].d == cfg.dh[i].d);
@@ -397,7 +410,7 @@ int main() {
             CHECK(L.size() >= expect.size() && std::equal(expect.begin(), expect.end(), L.begin()));
             auto s = C.state();
             CHECK(s.info == "JAKA Zu 7 2.1.4");
-            CHECK(s.model_note.rfind("MODEL CHECK OK: MIRRORED", 0) == 0);  // status TCP was made with the mirrored model
+            CHECK(s.model_note.rfind("MODEL CHECK OK: ROBOT", 0) == 0);  // status TCP was made with the reported model, home offsets ignored
             CHECK(s.robot.valid && s.robot.powered && s.robot.enabled && s.robot.task_mode == 2 && s.robot.errcode == "0x0");
             CHECK(norm(s.frames[6].p - s.actual_tcp.p) < 1e-2);
             CHECK(std::fabs(s.q[1] - 87 * kDeg) < 1e-6);                            // joints from status, deg -> rad
@@ -416,6 +429,10 @@ int main() {
             CHECK(std::fabs(v[1] - 87) < 1e-4 && std::fabs(v[5] - 104.8) < 1e-4);  // holds the measured joints, degrees
             for (int k = 0; k < 10; k++) { C.on_cmd(Mode::Mirror, false, {}, M3{}); sleep_ms(8); }
             CHECK(wait_for([&] { return C.state().kind == Kind::Cart && !C.state().busy; }, 3));
+            CHECK(J.merged == 0);  // no two commands ever reached the controller in one packet
+            C.action(Action::Auto);  // this firmware does not have the command: reported at once, nothing breaks
+            CHECK(wait_for([&] { return C.state().msg.find("automatic mode failed") != std::string::npos; }, 1));
+            CHECK(C.state().msg.find("unsupported command") != std::string::npos && !C.state().estop);
             J.fail_servo = true;  // controller rejects a command
             CHECK(wait_for([&] { return C.state().estop; }, 1));
             CHECK(C.state().msg.find("servo_j rejected: protective stop") != std::string::npos);
@@ -458,7 +475,7 @@ int main() {
         CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
         auto s = C.state();
         CHECK(s.robot.powered && s.robot.enabled && s.robot.push_age < 0 && s.robot.push_ms == 2000);
-        CHECK(std::fabs(s.q[1] - 87 * kDeg) < 1e-6 && s.model_note.rfind("MODEL CHECK OK: MIRRORED", 0) == 0);
+        CHECK(std::fabs(s.q[1] - 87 * kDeg) < 1e-6 && s.model_note.rfind("MODEL CHECK OK: ROBOT", 0) == 0);
         sleep_ms(300);
         CHECK(!C.state().estop && J.count("servo_j") > 20);
         J.q_deg[0] = 20;  // the robot moves: the headset sees it
@@ -484,7 +501,7 @@ int main() {
         J.tool = "[0.0, 0.0, 130.0, 0.0, 0.0, -90.0]";
         Joints q;
         for (int i = 0; i < 6; i++) q[i] = J.q_deg[i] * kDeg;
-        Pose T = fk_frames(q, cfg.dh)[6] * Pose{rpy_to_R(0, 0, -90 * kDeg), {0, 0, 130}};
+        Pose T = fk_frames(q, mirror_dh(cfg.dh))[6] * Pose{rpy_to_R(0, 0, -90 * kDeg), {0, 0, 130}};
         V3 r = R_to_rpy(T.R);
         double v[6] = {T.p.x, T.p.y, T.p.z, r.x / kDeg, r.y / kDeg, r.z / kDeg};
         for (int i = 0; i < 6; i++) J.tcp[i] = v[i];
@@ -494,7 +511,7 @@ int main() {
         Controller C(c, log);
         CHECK(wait_for([&] { return C.state().ready && !C.state().estop; }, 3));
         auto s = C.state();
-        CHECK(s.model_note.rfind("MODEL CHECK OK: ROBOT'S DH AS REPORTED", 0) == 0);  // checked OK, so user frame doesn't block
+        CHECK(s.model_note.rfind("MODEL CHECK OK: MIRRORED DH", 0) == 0);  // checked OK, so user frame doesn't block
         CHECK(s.robot.user_id == 2);
     }
     {

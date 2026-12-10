@@ -49,10 +49,11 @@ mdh3 = 0    360   0       0
 mdh4 = 0    303.5 -115.01 0
 mdh5 = 90   0     113.5   0
 mdh6 = -90  0     107     0
-model_mirror = 1              # 1 = wrist on the side the real Zu 7 has it (used until the robot's own check decides)
+mirror_model = 0              # 1 = mirrored arm model. Only a fallback: on connect the app checks the model against the robot
 joint_min = -360 -85 -175 -85 -360 -360
 joint_max =  360 265  175 265  360  360
-sim_start = 14.8 87 -91.3 94.3 -90 104.8   # degrees: tool pointing down, 450 mm in front
+sim_start = -14.8 87 -91.3 94.3 90 104.8   # degrees: tool pointing down, 450 mm in front
+send_gap_ms = 5               # the controller reads one command per packet: never send two closer than this
 
 # ---------- display ----------
 passthrough = 1               # see the real room
@@ -70,7 +71,8 @@ struct Config {
     double max_jump_mm = 80, mirror_scale = 1.0;
     double joint_speed_deg_s = 30, joint_margin_deg = 2, ik_joint_speed_deg_s = 90, jog_lin_speed_mm_s = 50, jog_rot_speed_deg_s = 15;
     int tool_id = -1, watchdog_ms = 1000;
-    bool servo_filter = true, model_mirror = true;
+    bool servo_filter = true, model_mirror = false;
+    int send_gap_ms = 5;
     DHTable model() const { return model_mirror ? mirror_dh(dh) : dh; }  // model for display and simulation
     V3 ws_min{-700, -700, 50}, ws_max{700, 700, 900};
     double max_reach_mm = 780, min_xy_mm = 150;
@@ -160,7 +162,9 @@ private:
             return true;
         }
         if (k.size() == 3 && k[0] == 'd' && k[1] == 'h' && k[2] >= '1' && k[2] <= '6') return true;  // old model format: ignored
-        if (k == "model_mirror") { if (!rd(v, b)) return false; model_mirror = b != 0; return true; }
+        if (k == "model_mirror") return true;  // old key (default was mirrored, which the real robot disproved): ignored
+        if (k == "mirror_model") { if (!rd(v, b)) return false; model_mirror = b != 0; return true; }
+        if (k == "send_gap_ms") return rdi(v, send_gap_ms, 0, 7);
         if (k == "jog_lin_speed_mm_s") return rdr(v, jog_lin_speed_mm_s, 1, 500);
         if (k == "jog_rot_speed_deg_s") return rdr(v, jog_rot_speed_deg_s, 1, 90);
         if (k == "servo_filter") { if (!rd(v, b)) return false; servo_filter = b != 0; return true; }
@@ -172,7 +176,12 @@ private:
         std::array<double, 6> t;
         if (k == "joint_min") { if (!rd6(v, t)) return false; for (int i = 0; i < 6; i++) joint_limits[i][0] = t[i] * kDeg; return true; }
         if (k == "joint_max") { if (!rd6(v, t)) return false; for (int i = 0; i < 6; i++) joint_limits[i][1] = t[i] * kDeg; return true; }
-        if (k == "sim_start") { if (!rd6(v, t)) return false; for (int i = 0; i < 6; i++) sim_start[i] = t[i] * kDeg; return true; }
+        if (k == "sim_start") {
+            if (!rd6(v, t)) return false;
+            if (t[0] == 14.8 && t[4] == -90 && t[1] == 87) { t[0] = -14.8; t[4] = 90; }  // old default, made for the mirrored model
+            for (int i = 0; i < 6; i++) sim_start[i] = t[i] * kDeg;
+            return true;
+        }
         return false;
     }
 };
